@@ -558,7 +558,7 @@ export default {
   "gerber": {
     "estimatedOutlineTitle": "추정된 기판 외곽",
     "estimatedOutlineMissing": "기판 외곽이 없어 패드 범위로 외곽을 추정했습니다.",
-    "estimatedOutlineInvalid": "기판 외곽을 읽지 못해 패드 범위로 추정했습니다.",
+    "estimatedOutlineInvalid": "기판 외곽 레이어에서 유효한 닫힌 윤곽을 찾을 수 없어 패드 범위로 외곽을 추정했습니다.",
     "estimatedOutlineHint": "추정 범위는 실제 PCB 외곽과 다르며 위치 고정 홈이 맞지 않을 수 있습니다.",
     "estimatedSize": "추정 외곽",
     "chooseCompleteFile": "외곽이 포함된 파일 선택",
@@ -608,7 +608,7 @@ export default {
     "unsupportedOutline": "지원하지 않는 파일: {name}. ZIP 또는 외곽 Gerber (.gko/.gm1/.gme/.gbr)를 선택하세요.",
     "unsupportedPaste": "지원하지 않는 파일: {name}. ZIP 또는 페이스트 Gerber (.gtp/.gbp/.gpt/.gpb/.gbr)를 선택하세요.",
     "outlineNotFound": "ZIP에 외곽 파일이 없습니다. .GKO / .GM1 / Edge.Cuts / outline을 확인하세요.",
-    "invalidOutline": "외곽 파일 {name}의 꼭짓점은 {n}개입니다. 최소 3개가 필요합니다. 파일을 확인하세요.",
+    "invalidOutline": "{name}에서 유효한 닫힌 윤곽을 찾을 수 없습니다. 기판 외곽이 닫혀 있는지 확인한 후 다시 가져오세요.",
     "pasteNotFound": "페이스트 레이어가 없습니다. .GTP / .GBP 또는 이름에 paste가 포함된 파일을 확인하세요.",
     "noPads": "페이스트 레이어에서 패드를 찾지 못했습니다. 파일을 확인하세요."
   },

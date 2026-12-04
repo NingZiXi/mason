@@ -4,6 +4,7 @@ import { detectOutlineFiles } from '../../lib/gerber/outline-detect';
 import { detectPasteFiles } from '../../lib/gerber/paste-detect';
 import { useGerberOutline } from '../useGerberOutline';
 import { useGerberStencil } from '../useGerberStencil';
+import { i18n } from '../../i18n';
 
 const outline = '%FSLAX24Y24*%\n%MOMM*%\nG01*\nX0Y0D02*\nX100000Y0D01*\nX100000Y200000D01*\nX0Y200000D01*\nX0Y0D01*\nM02*';
 const paste = '%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,1.8*%\nD10*\nX50000Y50000D03*\nM02*';
@@ -51,4 +52,21 @@ describe('Gerber archive metadata sidecars', () => {
     expect(result?.topPads[0].padRole).toBe('testpoint');
     expect(result?.topPads[0].padRoleSource).toBe('flying-probe');
   });
+});
+
+it('reports a fragmented outline with a closed cutout as invalid in both import modes', async () => {
+  // Four exterior strokes have 1 mm corner gaps, while the 2 mm cutout is closed.
+  const fragmented = [
+    '%FSLAX24Y24*%', '%MOMM*%', 'G01*',
+    'X10000Y0D02*', 'X990000Y0D01*', 'X1000000Y10000D02*', 'X1000000Y490000D01*',
+    'X990000Y500000D02*', 'X10000Y500000D01*', 'X0Y490000D02*', 'X0Y10000D01*',
+    'X400000Y200000D02*', 'X420000Y200000D01*', 'X420000Y220000D01*',
+    'X400000Y220000D01*', 'X400000Y200000D01*', 'M02*',
+  ].join('\n');
+  const file = await zipFile([['board.gko', fragmented], ['board.gtp', paste]]);
+  const jig = useGerberOutline(), stencil = useGerberStencil();
+  const [board, estimate] = await Promise.all([jig.processFile(file), stencil.processFile(file)]);
+  expect(board).toBeNull();
+  expect(jig.error.value).toBe(i18n.global.t('gerber.invalidOutline', { name: 'board.gko' }));
+  expect(estimate).toMatchObject({ outlineSource: 'pads-bounds', outlineFallbackReason: 'invalid', padCount: 1 });
 });

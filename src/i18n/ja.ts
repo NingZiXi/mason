@@ -558,7 +558,7 @@ export default {
   "gerber": {
     "estimatedOutlineTitle": "推定された基板外形",
     "estimatedOutlineMissing": "基板外形がありません。パッド範囲から外形を推定しています。",
-    "estimatedOutlineInvalid": "基板外形を読み取れませんでした。パッド範囲から推定しています。",
+    "estimatedOutlineInvalid": "基板外形レイヤーに有効な閉じた輪郭が見つかりません。パッド範囲から外形を推定しています。",
     "estimatedOutlineHint": "推定範囲は実際の基板外周とは異なり、位置決め溝が合わない可能性があります。",
     "estimatedSize": "推定外形",
     "chooseCompleteFile": "外形を含むファイルを選択",
@@ -608,7 +608,7 @@ export default {
     "unsupportedOutline": "未対応のファイル：{name}。ZIP または外形 Gerber (.gko/.gm1/.gme/.gbr) を選んでください。",
     "unsupportedPaste": "未対応のファイル：{name}。ZIP またはペースト Gerber (.gtp/.gbp/.gpt/.gpb/.gbr) を選んでください。",
     "outlineNotFound": "ZIP 内に外形ファイルがありません。.GKO / .GM1 / Edge.Cuts / outline を確認してください。",
-    "invalidOutline": "外形 {name} の頂点は {n} 個です。3 個以上必要です。ファイルを確認してください。",
+    "invalidOutline": "{name} に有効な閉じた輪郭が見つかりません。基板外形が閉じていることを確認し、再度インポートしてください。",
     "pasteNotFound": "ペースト層が見つかりません。.GTP / .GBP または paste を含むファイル名を確認してください。",
     "noPads": "ペースト層からパッドを取得できません。ファイルを確認してください。"
   },

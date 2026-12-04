@@ -159,7 +159,7 @@ describe('localized import errors', () => {
   it('keeps unexpected technical diagnostics and formats known error parameters', () => {
     expect(formatImportError(new Error('ZIP CRC mismatch'))).toBe('ZIP CRC mismatch');
     expect(formatImportError(null)).toBeNull();
-    expect(formatImportError(new GerberImportError('gerber.invalidOutline', { name: 'board.GKO', n: 2 })))
-      .toBe(i18n.global.t('gerber.invalidOutline', { name: 'board.GKO', n: 2 }));
+    expect(formatImportError(new GerberImportError('gerber.invalidOutline', { name: 'board.GKO' })))
+      .toBe(i18n.global.t('gerber.invalidOutline', { name: 'board.GKO' }));
   });
 });

@@ -15,6 +15,7 @@ import { arcSweep, computeBbox, type BoundingBox } from "./bbox";
 export type { BoundingBox } from "./bbox";
 import { pointInPolygon } from "./geometry";
 import { stitchOutline, type OutlineStroke } from "./outline-stitching";
+import { fragmentedPerimeterFinder } from "./outline-topology";
 import { splitBridgedOutline } from "./bridges";
 import { decodeGerberCoordinate } from './coordinate';
 
@@ -425,7 +426,7 @@ function analyzeOutline(text: string) {
     }
   }
 
-  const { closed, open, groups } = stitchOutline(contours);
+  const { closed, open, groups, unfinishedStrokesByGroup } = stitchOutline(contours);
 
   const areaOf = (c: Array<[number, number]>): number => Math.abs(signedArea(c));
   const contourBbox = (c: Array<[number, number]>) => {
@@ -461,20 +462,31 @@ function analyzeOutline(text: string) {
   const unfinished = new Map<object | undefined, ContourEntry[]>();
   for (const path of open) {
     if (path.length < 3) continue;
+    const group = groups.get(path);
     const entry = describeContour([...path, path[0]]);
     if (entry.area <= 1e-6) continue;
-    const group = groups.get(path);
     const perimeters = unfinished.get(group);
     if (perimeters) perimeters.push(entry);
     else unfinished.set(group, [entry]);
   }
   const cutoutCandidates = new Set<OutlineStroke['points']>();
-  const incompleteBoards = new Set<ContourEntry>();
+  const incompleteBoards = new Set<ContourEntry['bbox']>();
+  const findPerimeter = new Map([...unfinishedStrokesByGroup].map(([group, paths]) => [group, fragmentedPerimeterFinder(paths)]));
   for (const entry of contourEntries) {
-    for (const perimeter of unfinished.get(groups.get(entry.c)) ?? []) {
+    const group = groups.get(entry.c);
+    for (const perimeter of unfinished.get(group) ?? []) {
       if (!contourContains(perimeter, entry)) continue;
       cutoutCandidates.add(entry.c);
-      incompleteBoards.add(perimeter);
+      incompleteBoards.add(perimeter.bbox);
+    }
+    // Detached edges cannot enclose a ring as individual polygons. Check
+    // authored and reconstructed rings alike against the actual fragments.
+    if (!cutoutCandidates.has(entry.c)) {
+      const perimeter = findPerimeter.get(group)?.(entry.bbox);
+      if (perimeter) {
+        cutoutCandidates.add(entry.c);
+        incompleteBoards.add(perimeter);
+      }
     }
   }
   const boardCandidates = contourEntries.filter(entry => !cutoutCandidates.has(entry.c));
@@ -493,7 +505,7 @@ function analyzeOutline(text: string) {
   });
   // A disjoint incomplete perimeter with a cutout is evidence of another
   // board. Keep the whole panel and its pads, but only offer verified children.
-  const hasIncompleteNeighbor = boardEntries.length === 1 && [...incompleteBoards].some(({ bbox: b }) => {
+  const hasIncompleteNeighbor = boardEntries.length === 1 && [...incompleteBoards].some((b) => {
     const { bbox: a } = boardEntries[0];
     return b.x1 < a.x0 || a.x1 < b.x0 || b.y1 < a.y0 || a.y1 < b.y0;
   });

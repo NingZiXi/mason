@@ -1,3 +1,4 @@
+import { recoverBranchedOutlines } from './outline-branches';
 import { MAX_JOIN_MM, outlineEnd, proposeOutlineJoin, type OutlinePoint } from './outline-repair';
 import { conflictingOutlineRepairs, type OutlineSeams } from './outline-topology';
 
@@ -84,11 +85,13 @@ export function stitchOutline(strokes: OutlineStroke[]) {
 
   const repaired = new Map<Path, OutlineSeams>();
   const unfinishedStrokes: Path[] = [];
+  const sourceStrokes = new Map<Path, Path[]>();
   const visited = new Set<number>();
   function trace(start: number) {
     if (visited.has(start >> 1)) return;
     const path = grouped([], parts[start >> 1].group);
     const unfinished = !links[start];
+    const source: Path[] = [];
     const seams: OutlineSeams | undefined = unfinished ? undefined : new Map();
     const append = (p: OutlinePoint, oldFrom?: OutlinePoint, oldTo?: OutlinePoint) => {
       const last = path[path.length - 1];
@@ -102,7 +105,10 @@ export function stitchOutline(strokes: OutlineStroke[]) {
     do {
       visited.add(entry >> 1);
       const { points } = parts[entry >> 1];
-      if (unfinished) unfinishedStrokes.push(points);
+      if (unfinished) {
+        unfinishedStrokes.push(points);
+        source.push(points);
+      }
       const reverse = (entry & 1) !== 0;
       const exit = links[entry ^ 1];
       let previous: OutlinePoint | undefined;
@@ -115,8 +121,10 @@ export function stitchOutline(strokes: OutlineStroke[]) {
       if (exit?.repaired) inferred = true;
       entry = exit?.target ?? -1;
     } while (entry !== -1 && entry !== start);
-    if (entry === -1) open.push(path);
-    else {
+    if (entry === -1) {
+      open.push(path);
+      sourceStrokes.set(path, source);
+    } else {
       append(path[0]);
       if (path.length < 4) return;
       if (inferred && seams) repaired.set(path, seams);
@@ -132,5 +140,38 @@ export function stitchOutline(strokes: OutlineStroke[]) {
     if (invalid.has(path)) open.push(path);
     else closed.push(path);
   }
-  return { closed, open, groups };
+  // Preserve the normal path for clean profiles. Try recovering only strokes
+  // that failed to close, and never mix repeat instances.
+  const byGroup = new Map<object | undefined, Path[]>();
+  for (const [path, source] of sourceStrokes) {
+    const group = groups.get(path);
+    const strokes = byGroup.get(group);
+    if (strokes) for (const stroke of source) strokes.push(stroke);
+    else byGroup.set(group, [...source]);
+  }
+  const consumed = new Set<Path>();
+  const recoveredStrokes = new Set<Path>();
+  for (const [group, strokes] of byGroup) {
+    const recovered = recoverBranchedOutlines(strokes);
+    if (!recovered.length) continue;
+    const candidates = new Map(recovered.map(({ path, seams }) => [path, seams]));
+    const conflicts = conflictingOutlineRepairs(closed.filter(path => groups.get(path) === group), candidates, strokes);
+    for (const ring of recovered) {
+      if (conflicts.has(ring.path)) continue;
+      closed.push(grouped(ring.path, group));
+      for (const stroke of ring.strokes) recoveredStrokes.add(stroke);
+    }
+  }
+  for (const [path, source] of sourceStrokes) {
+    if (source.every(stroke => recoveredStrokes.has(stroke))) {
+      consumed.add(path);
+      groups.delete(path);
+    }
+  }
+  const unfinishedStrokesByGroup = new Map<object | undefined, Path[]>();
+  for (const [group, strokes] of byGroup) {
+    const remaining = strokes.filter(stroke => !recoveredStrokes.has(stroke));
+    if (remaining.length > 1) unfinishedStrokesByGroup.set(group, remaining);
+  }
+  return { closed, open: open.filter(path => !consumed.has(path)), groups, unfinishedStrokesByGroup };
 }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { extractOutline } from '../parser';
+import { conflictingOutlineRepairs, type OutlineSeams } from '../outline-topology';
+import issue11 from './fixtures/issue-11.gko?raw';
 
 type Point = [number, number];
 const header = '%FSLAX45Y45*%\n%MOMM*%\n';
@@ -100,4 +102,125 @@ describe('stitching Gerber outline strokes', () => {
     const slot = line([10, 2], [11, 2], [11, 3], [10, 3], [10, 2]);
     expect(extractOutline(header + board + open + slot).holes).toEqual([[[10, 2], [11, 2], [11, 3], [10, 3], [10, 2]]]);
   });
+});
+
+
+describe('recovery of Gerber profiles with overlapping strokes', () => {
+  it('recovers issue #11 as one 100 × 50 mm board with all four edge slots', () => {
+    const o = extractOutline(issue11);
+    expect(o.points[o.points.length - 1]).toEqual(o.points[0]);
+    expect(o.isPanel).toBe(false);
+    expect(o.holes).toHaveLength(0);
+    expect(o.bbox.maxX - o.bbox.minX).toBeCloseTo(100, 2);
+    expect(o.bbox.maxY - o.bbox.minY).toBeCloseTo(50, 2);
+    const area = Math.abs(o.points.slice(1).reduce((sum, [x, y], i) => {
+      const [px, py] = o.points[i];
+      return sum + px * y - py * x;
+    }, 0) / 2);
+    expect(area).toBeGreaterThan(4968);
+    expect(area).toBeLessThan(4971);
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+      expect(o.points.some(([x, y]) => sx * x > 47 && sx * x < 47.6 && sy * y > 21 && sy * y < 22)).toBe(true);
+    }
+  });
+
+  it('nodes an endpoint onto the middle of another stroke and prunes short overlaps', () => {
+    const o = extractOutline(header + [
+      line([0, 0], [12, 0]), line([10, 0], [10, 10]), line([10, 10.001], [0, 10]),
+      line([0, 10], [0, 0]), line([8, 0], [11, 0]), line([5, 0], [5, 0.5]),
+    ].join(''));
+    expect(o.bbox).toMatchObject({ minX: 0, maxX: 10, minY: 0, maxY: 10.001 });
+    expect(o.points[o.points.length - 1]).toEqual(o.points[0]);
+    expect(o.holes).toHaveLength(0);
+  });
+
+  it('rejects a connected network with competing closed paths', () => {
+    const o = extractOutline(header + [
+      line([0, 0], [10, 0]), line([10, 0], [10, 10]), line([10, 10], [0, 10]),
+      line([0, 10], [0, 0]), line([0, 0], [10, 10]),
+    ].join(''));
+    expect(o.points).toEqual([]);
+  });
+
+  it('does not promote a small sub-loop with a long unclosed branch to the board outline', () => {
+    const o = extractOutline(header + [
+      line([0, 0], [10, 0]), line([10, 0], [10, 10]), line([10, 10], [0, 10]),
+      line([0, 10], [0, 0]), line([0, 0], [-20, 0]),
+    ].join(''));
+    expect(o.points).toEqual([]);
+  });
+
+  it('does not replace a missing edge with a chord, even when the remaining edges branch', () => {
+    const o = extractOutline(header + [
+      line([0, 0], [12, 0]), line([10, 0], [10, 10]), line([10, 10], [0, 10]),
+      line([0, 10], [0, 4]), line([5, 0], [5, 0.5]),
+    ].join(''));
+    expect(o.points).toEqual([]);
+  });
+});
+
+const branchedRectangle = (x: number, y: number, width: number, height: number, stub = 0.1) => [
+  line([x, y], [x + width, y]), line([x + width, y], [x + width, y + height]),
+  line([x + width, y + height], [x, y + height]), line([x, y + height], [x, y]),
+  line([x, y], [x - stub, y]),
+].join('');
+
+const fragmentedFrame = [
+  line([1, 0], [99, 0]), line([100, 1], [100, 49]),
+  line([99, 50], [1, 50]), line([0, 49], [0, 1]),
+].join('');
+
+describe('conservative recovery of unfinished Gerber geometry', () => {
+  it.each([
+    ['reconstructed', branchedRectangle(40, 20, 2, 2)],
+    ['already closed', line([40, 20], [42, 20], [42, 22], [40, 22], [40, 20])],
+  ])('does not report an %s 2 mm cutout as the board inside four detached outer edges', (_label, hole) => {
+    const src = header + fragmentedFrame + hole;
+    expect(extractOutline(src).points).toEqual([]);
+    expect(extractOutline(src, { panel: true }).points).toEqual([]);
+  });
+
+  it('offers only the verified neighbor of an unfinished board and keeps its actual cutout', () => {
+    const src = header + fragmentedFrame + branchedRectangle(40, 20, 2, 2) +
+      branchedRectangle(110, 0, 20, 20) + branchedRectangle(116, 6, 2, 2);
+    const result = extractOutline(src, { panel: false });
+    expect(result.isPanel).toBe(true);
+    expect(result.boards).toBeUndefined(); // No choice between multiple verified children.
+    expect(result.bbox).toMatchObject({ minX: 110, maxX: 130, minY: 0, maxY: 20 });
+    expect(result.holes).toHaveLength(1);
+    expect(result.holes[0]).toContainEqual([116, 6]);
+    const panel = extractOutline(src, { panel: true });
+    expect(panel.bbox).toMatchObject({ minX: 0, maxX: 130, minY: 0 });
+    expect(panel.bbox.maxY).toBeCloseTo(50, 6);
+  });
+
+  it('does not mistake four short, disconnected marks for an enclosing board', () => {
+    const marks = [line([10, 0], [20, 0]), line([30, 10], [30, 20]),
+      line([20, 30], [10, 30]), line([0, 20], [0, 10])].join('');
+    const result = extractOutline(header + marks + branchedRectangle(12, 12, 4, 4));
+    expect(result.bbox).toMatchObject({ minX: 12, maxX: 16, minY: 12, maxY: 16 });
+  });
+
+  it('extends free ends along their edges to a uniquely supported nearby T', () => {
+    const o = extractOutline(header + line([-1, 0], [11, 0]) + line([10, 0.001], [10, 10]) +
+      line([10, 10], [0, 10]) + line([0, 10], [0, 0.001]));
+    expect(o.points).toContainEqual([0, 0]);
+    expect(o.points).toContainEqual([10, 0]);
+    expect(o.bbox).toMatchObject({ minX: 0, maxX: 10, minY: 0, maxY: 10 });
+  });
+
+  it('leaves the profile unfinished when two nearby edges could receive the same end', () => {
+    const src = header + line([0, 0], [12, 0]) + line([10, 0.001], [10, 10]) +
+      line([10, 10], [0, 10]) + line([0, 10], [0, 0]);
+    expect(extractOutline(src).points).toContainEqual([10, 0]);
+    expect(extractOutline(src + line([9.95, -0.002], [10.05, -0.002])).points).toEqual([]);
+  });
+});
+
+it('validates a repair amongst 6,000 overlapping X ranges and still rejects a crossing', () => {
+  const ring = (y: number): Point[] => [[0, y], [2, y], [2, y + 1], [0, y + 1], [0, y]];
+  const known = Array.from({ length: 6_000 }, (_, i) => ring(2 * i));
+  const safe = ring(12_001), crossing = ring(7_000.5);
+  const repairs = new Map<Point[], OutlineSeams>([[safe, new Map()], [crossing, new Map()]]);
+  expect(conflictingOutlineRepairs(known, repairs, [])).toEqual(new Set([crossing]));
 });

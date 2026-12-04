@@ -484,14 +484,14 @@ export default {
   gerber: {
     estimatedOutlineTitle: "Estimated board outline",
     estimatedOutlineMissing: "No board outline found. The shape is estimated from pad bounds.",
-    estimatedOutlineInvalid: "The board outline could not be read. The shape is estimated from pad bounds.",
+    estimatedOutlineInvalid: "No usable closed contour was found in the board outline layer. The shape is estimated from pad bounds.",
     estimatedOutlineHint: "Pad bounds are not the actual PCB edge. The locating pocket may not fit.",
     estimatedSize: "Estimated outline",
     chooseCompleteFile: "Choose a file with an outline",
     unsupportedOutline: "Unsupported file: {name}. Choose a ZIP or outline Gerber (.gko/.gm1/.gme/.gbr).",
     unsupportedPaste: "Unsupported file: {name}. Choose a ZIP or paste Gerber (.gtp/.gbp/.gpt/.gpb/.gbr).",
     outlineNotFound: "No outline file found in the ZIP. Check for .GKO / .GM1 / Edge.Cuts / outline.",
-    invalidOutline: "Outline {name} has {n} vertices; at least 3 are required. Check the file.",
+    invalidOutline: "No usable closed contour was found in {name}. Check that the board outline is closed, then import the file again.",
     pasteNotFound: "No paste layer found. Check for .GTP / .GBP or files named paste.",
     noPads: "No pads could be parsed from the paste layers. Check the files.",
 

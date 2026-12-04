@@ -96,7 +96,7 @@ export function useGerberOutline() {
 
   function finalize(filename: string, { panel: outline, single: singleOutline }: ReturnType<typeof extractOutlineScopes>): GerberOutlineResult {
     if (outline.points.length < 3) {
-      throw new GerberImportError('gerber.invalidOutline', { name: filename, n: outline.points.length });
+      throw new GerberImportError('gerber.invalidOutline', { name: filename });
     }
 
     const variants = makePanelVariants({ panel: outline, single: singleOutline });

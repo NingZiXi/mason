@@ -484,14 +484,14 @@ export default {
   gerber: {
     estimatedOutlineTitle: "板框为估算外形",
     estimatedOutlineMissing: "未找到板框，当前按焊盘范围估算外形。",
-    estimatedOutlineInvalid: "板框未能识别，当前按焊盘范围估算外形。",
+    estimatedOutlineInvalid: "未能从板框层识别出闭合轮廓，当前按焊盘范围估算外形。",
     estimatedOutlineHint: "估算范围不代表实际 PCB 外缘，定位槽可能不匹配。",
     estimatedSize: "估算外形",
     chooseCompleteFile: "选择含板框的文件",
     unsupportedOutline: "不支持的文件：{name}。请选择 ZIP 或板框 Gerber (.gko/.gm1/.gme/.gbr)。",
     unsupportedPaste: "不支持的文件：{name}。请选择 ZIP 或锡膏 Gerber (.gtp/.gbp/.gpt/.gpb/.gbr)。",
     outlineNotFound: "ZIP 中未找到板框文件，请检查 .GKO / .GM1 / Edge.Cuts / outline。",
-    invalidOutline: "板框文件 {name} 只有 {n} 个顶点，至少需要 3 个。请检查文件。",
+    invalidOutline: "板框文件 {name} 中未找到可用的闭合轮廓。请检查板框是否闭合，再重新导入。",
     pasteNotFound: "未找到锡膏层，请检查 .GTP / .GBP 或文件名含 paste 的文件。",
     noPads: "锡膏层未解析到焊盘，请检查文件。",
 
