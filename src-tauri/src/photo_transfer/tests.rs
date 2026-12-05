@@ -82,9 +82,13 @@ async fn expect_closed(info: &TransferInfo) {
         loop {
             match TcpStream::connect(address).await {
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                // Linux can reset a handshake already queued when the listener
+                // closes. Wait for a fresh connection to be refused.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
                 Err(error) => panic!("unexpected closed-port result from {address}: {error}"),
-                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Ok(_) => {}
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
