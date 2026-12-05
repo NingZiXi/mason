@@ -1,5 +1,6 @@
+import { DEFAULT } from '../../stores/config';
 import { describe, expect, it, vi } from 'vitest';
-import { modelExportPlan, exportModels, ModelExportError, type ModelExportPart } from '../model-export';
+import { modelExportPlan, exportModels, captureModelExportParts, ModelExportError, type ModelExportPart } from '../model-export';
 
 const parts: ModelExportPart[] = [
   { name: 'base', rust: 'base', filename: 'jig_base.stl', bytes: new ArrayBuffer(12) },
@@ -14,6 +15,14 @@ describe('export file scope', () => {
     ]);
   });
 
+  it.each(['stl', 'step'] as const)('lists only one pair of frames and a separately named tray for each face (%s)', fmt => {
+    expect(modelExportPlan('jig', fmt, true, true, true).map(p => p.filename)).toEqual([
+      `jig_base.${fmt}`, `jig_top_cover.${fmt}`, `jig_pcb_insert_top.${fmt}`, `jig_pcb_insert_bottom.${fmt}`,
+    ]);
+    expect(modelExportPlan('stencil', fmt, true, true, true).map(p => p.filename)).toEqual([
+      `stencil_top.${fmt}`, `stencil_bottom.${fmt}`,
+    ]);
+  });
   it.each([
     [true, false, ['stencil_top.stl']], [false, true, ['stencil_bottom.stl']],
     [true, true, ['stencil_top.stl', 'stencil_bottom.stl']], [false, false, ['stencil_top.stl']],
@@ -35,6 +44,54 @@ function setup(behavior?: (command: string, args?: Record<string, unknown>) => u
 }
 
 describe('model export transactions', () => {
+  it('writes top and bottom with separately captured geometry and only one shared frame pair', async () => {
+    const { invoke, options } = setup();
+    const plan = modelExportPlan('jig', 'stl', true, true, true);
+    const config = {
+      ...DEFAULT, stencilPlacementEnabled: true, stencilSharedSheet: true, componentReliefEnabled: true,
+      jigPrintSide: 'bottom' as const,
+      stencilPlacements: { top: { x: 6, y: 19, quarter: 0 as const }, bottom: { x: -4, y: -21, quarter: 2 as const } },
+      componentReliefRegions: { top: [], bottom: [{
+        id: 'underside-opamp', shape: 'rect' as const, depth: 12, x: 3, y: 2, width: 4, height: 2,
+      }] },
+    };
+    const writes = captureModelExportParts(config, plan);
+    config.stencilPlacements.bottom.x = 17;
+    config.componentReliefRegions.bottom[0].depth = 2;
+    await expect(exportModels({ invoke: options.invoke, parentDir: options.parentDir, name: options.name, parts: writes })).resolves.toBe('C:\\export\\board');
+    const requests = invoke.mock.calls.filter(([command]) => command === 'export_stl').map(([, args]) => ({
+      part: args?.part, params: args?.params, filename: String(args?.outputPath).split('\\').pop(),
+    }));
+    const top = { jig_print_side: 'top', pcb_placement: { x: 6, y: 19, quarter: 0 },
+      pcb_placement_peer: { x: -4, y: -21, quarter: 2 }, component_relief_regions: [], insert_height: 8 };
+    const bottom = { jig_print_side: 'bottom', pcb_placement: { x: -4, y: -21, quarter: 2 },
+      pcb_placement_peer: { x: 6, y: 19, quarter: 0 }, component_relief_regions: [{ id: 'underside-opamp', depth: 12 }] };
+    expect(requests).toMatchObject([
+      { part: 'base', params: top, filename: 'jig_base.stl' },
+      { part: 'top_cover', params: top, filename: 'jig_top_cover.stl' },
+      { part: 'pcb_insert', params: top, filename: 'jig_pcb_insert_top.stl' },
+      { part: 'pcb_insert', params: bottom, filename: 'jig_pcb_insert_bottom.stl' },
+    ]);
+    expect(requests[3].params).toHaveProperty('insert_height', expect.closeTo(14.8));
+    expect(invoke).toHaveBeenLastCalledWith('commit_model_export', { token: 'ours' });
+  });
+
+  it('rolls back the frame and other tray if the final tray cannot be exported', async () => {
+    const { invoke, options } = setup((command, args) => {
+      if (command === 'export_stl' && String(args?.outputPath).endsWith('jig_pcb_insert_bottom.step')) {
+        throw new Error('bottom tray is unsupported');
+      }
+    });
+    const plan = modelExportPlan('jig', 'step', true, true, true);
+    await expect(exportModels({ ...options, parts: plan })).rejects.toMatchObject({
+      completed: 3, total: 4, failedPart: 'insert_bottom', phase: 'write',
+    });
+    expect(invoke.mock.calls.map(call => call[0])).toEqual([
+      'begin_model_export', 'export_stl', 'export_stl', 'export_stl', 'export_stl', 'abort_model_export',
+    ]);
+    expect(invoke).toHaveBeenLastCalledWith('abort_model_export', { token: 'ours' });
+  });
+
   it('writes cached and generated parts only inside staging and commits once every part succeeds', async () => {
     const { invoke, options } = setup();
     expect(await exportModels(options)).toBe('C:\\export\\board');

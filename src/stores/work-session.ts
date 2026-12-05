@@ -3,6 +3,7 @@ import { defineStore } from 'pinia';
 import { useConfigStore } from './config';
 import { apertureSnapshot } from '../lib/pad-overrides';
 import { normalizePryNotchSides } from '../lib/config-presets';
+import { sharedStencilSheetActive } from '../lib/stencil-placement';
 
 export type ExportSnapshot = readonly unknown[];
 
@@ -18,11 +19,13 @@ export const useWorkSessionStore = defineStore('work-session', () => {
     if (key === 'pryNotchSides') return normalizePryNotchSides(config.config.pryNotchSides).join(',');
     if (key === 'panelGrid' || key === 'stencilPlacements') return JSON.stringify(value);
     if (key === 'componentReliefRegions') return reliefPlans.value;
+    // Both trays are exported together. Selecting which one to view is not an edit.
+    if (key === 'jigPrintSide' && sharedStencilSheetActive(config.config)) return null;
     // Choosing a mode on the empty welcome screen is not an edit.
     if (key === 'appMode' && !config.config.gerberFilename && !config.config.pcbOutlinePoints.length
       && !config.config.stencilPadsTop.length && !config.config.stencilPadsBottom.length) return null;
     return value;
-  }).concat(decisions.value));
+  }).concat(decisions.value, config.stencilPlacementHasDrafts));
   const acknowledged = shallowRef<ExportSnapshot | null>(null);
   const exporting = ref(false);
   const hasUnexportedChanges = computed(() => acknowledged.value !== null

@@ -36,6 +36,23 @@ describe("jig assembly", () => {
       disposeJigAssembly(bottom);
     } finally { texture.mockRestore(); }
   });
+  it('shows both groups of real sheet openings and flips the inactive group with the sheet', () => {
+    const pad = (x: number, y: number): PadPolygon => ({ type: 'rect', cx: x, cy: y, polarity: 'D',
+      parts: [{ polarity: 'D', points: [[x - 1, y - 1], [x + 1, y - 1], [x + 1, y + 1], [x - 1, y + 1]] }] });
+    const texture = vi.spyOn(padTextures, 'createStencilTexture').mockReturnValue(null);
+    const sharedPositions = { top: { x: 4, y: -20, quarter: 0 as const },
+      bottom: { x: 1, y: -22, quarter: 2 as const, stencilFlipped: true } };
+    const opts = { ...options, stencilSizeX: 100, stencilSizeY: 100,
+      stencilPadsTop: [pad(3, 2)], stencilPadsBottom: [pad(-1, 3)], sharedPositions };
+    try {
+      const top = buildJigAssembly(fixture(), { ...opts, jigPrintSide: 'top', placement: sharedPositions.top });
+      expect(texture.mock.lastCall?.[2].map(p => [p.cx, p.cy])).toEqual([[7, -18], [2, 19]]);
+      disposeJigAssembly(top);
+      const bottom = buildJigAssembly(fixture(), { ...opts, jigPrintSide: 'bottom', placement: sharedPositions.bottom });
+      expect(texture.mock.lastCall?.[2].map(p => [p.cx, p.cy])).toEqual([[7, 18], [2, -19]]);
+      disposeJigAssembly(bottom);
+    } finally { texture.mockRestore(); }
+  });
   it('flips an asymmetric PCB for bottom printing and preserves the common printing plane', () => {
     const group = buildJigAssembly(fixture(), { ...options, insertHeight: 12.8, jigPrintSide: 'bottom', pcbThickness: 1.6,
       pcbOutlinePoints: [[0, 0], [20, 0], [0, 12]] });

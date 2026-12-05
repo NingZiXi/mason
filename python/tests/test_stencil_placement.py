@@ -147,5 +147,138 @@ class PlacedTray(unittest.TestCase):
             self.assertFalse(inside(part, -26, 0, 0.1 if build is jg.build_base else 3.9))
 
 
+class SharedStencilFrames(unittest.TestCase):
+    def shared_params(self):
+        top = {"x": 4, "y": 15, "quarter": 0}
+        bottom = {"x": 0, "y": -25, "quarter": 2}
+        common = params(pcb_size_x=50, pcb_size_y=24, stencil_size_x=100, stencil_size_y=100,
+                        stencil_lip=20, jig_size=135, screw_spacing=40)
+        return (dict(common, jig_print_side="top", pcb_placement=top, pcb_placement_peer=bottom),
+                dict(common, jig_print_side="bottom", pcb_placement=bottom, pcb_placement_peer=top))
+
+    def test_shared_frames_use_both_slots_but_each_tray_only_cuts_its_own(self):
+        top, bottom = self.shared_params()
+        top_slot, top_platter, top_window, _ = polys(top)
+        bottom_slot, bottom_platter, bottom_window, _ = polys(bottom)
+        self.assertTrue(top_platter.equals(bottom_platter))
+        self.assertTrue(top_window.equals(bottom_window))
+        self.assertGreater(top_window.bounds[3], 37.7)  # both slot clearance and rim
+        self.assertLess(top_window.bounds[3], 48.0)     # leaves the 1 mm grip after B bevel
+        self.assertFalse(top_slot.intersects(bottom_slot))
+        for build in (jg.build_base, jg.build_cover):
+            frame = build(top)
+            self.assertAlmostEqual(frame.volume, build(bottom).volume, places=5)
+            self.assertFalse(inside(frame, 0, -35, 0.2), build.__name__)
+
+        top_tray, bottom_tray = jg.build_insert(top), jg.build_insert(bottom)
+        z = top["insert_height"] - 0.5
+        self.assertFalse(inside(top_tray, 4, 15, z))
+        self.assertTrue(inside(top_tray, 0, -25, z))
+        self.assertFalse(inside(bottom_tray, 0, -25, z))
+        self.assertTrue(inside(bottom_tray, 4, 15, z))
+        # Both trays have the same post pattern as the common frame.
+        post_x, post_y = jg.corner_screw_positions(top_window, top["jig_size"], top)[0]
+        for tray in (top_tray, bottom_tray):
+            self.assertFalse(inside(tray, post_x, post_y, z + 2))
+            self.assertTrue(inside(tray, post_x + 3.5, post_y, z + 2))
+        frame = jg.build_base(bottom)
+        self.assertFalse(inside(frame, post_x, post_y, 0.2))
+        self.assertTrue(inside(frame, post_x - 5.2, post_y, 0.2))
+
+    def test_shared_bottom_tray_mirrors_board_hole_and_only_its_relief(self):
+        _, bottom = self.shared_params()
+        bottom.update(pcb_outline_holes=[[[-17, 5], [-15, 5], [-15, 7], [-17, 7]]],
+                      component_relief_enabled=True, component_relief_depth=2,
+                      component_relief_regions=[{"id": "b", "shape": "rect", "x": -10, "y": 6,
+                                                 "width": 4, "height": 4}])
+        tray = jg.build_insert(bottom)
+        # Bottom mirror then 180° turn puts these features at (-x, y - 25).
+        self.assertFalse(inside(tray, 16, -19, 0.2))
+        self.assertTrue(inside(tray, -16, -19, 0.2))
+        self.assertFalse(inside(tray, 10, -19, 5.5))
+        self.assertTrue(inside(tray, -10, -19, 5.5))
+        self.assertTrue(inside(tray, 10, -19, 4.0))
+
+    def test_near_corner_slot_has_a_rim_after_the_platter_bevel(self):
+        raw = params(stencil_size_x=100, stencil_size_y=100, jig_size=135,
+                     stencil_lip=25, platter_corner_radius=8,
+                     pcb_placement={"x": 19, "y": 22, "quarter": 0},
+                     pcb_placement_peer={"x": -3, "y": -13, "quarter": 0})
+        slot, platter, _, _ = polys(raw)
+        self.assertTrue(platter.buffer(-0.75, join_style=2).covers(slot.buffer(0.39)))
+
+    def test_near_edge_real_proportions_use_the_same_compact_interfaces(self):
+        top = {"x": 0, "y": -35.95, "quarter": 2}
+        bottom = {"x": 0, "y": -22.13, "quarter": 2}
+        common = params(pcb_size_x=50, pcb_size_y=24, stencil_size_x=100, stencil_size_y=100,
+                        jig_size=135, window_gap=0.4, screw_spacing=40)
+        active_top = dict(common, jig_print_side="top", pcb_placement=top, pcb_placement_peer=bottom)
+        active_bottom = dict(common, jig_print_side="bottom", pcb_placement=bottom, pcb_placement_peer=top)
+        self.assertTrue(jg.validate_component_relief(active_top)["valid"])
+        self.assertTrue(jg.validate_component_relief(active_bottom)["valid"])
+        _, top_platter, top_window, _ = polys(active_top)
+        _, bottom_platter, bottom_window, _ = polys(active_bottom)
+        self.assertTrue(top_platter.equals(bottom_platter))
+        self.assertTrue(top_window.equals(bottom_window))
+        self.assertAlmostEqual(top_platter.bounds[1], -48.55)
+        self.assertAlmostEqual(top_window.bounds[1], -48.95)
+        self.assertEqual(len(top_platter.exterior.coords), 5)
+        for build in (jg.build_base, jg.build_cover):
+            frame = build(active_top)
+            self.assertAlmostEqual(frame.volume, build(active_bottom).volume, places=5)
+            contacting_z = 3.9999 if build is jg.build_base else 0.0001
+            self.assertTrue(inside(frame, 0, -49.1, contacting_z))
+            self.assertFalse(inside(frame, 0, -48.8, contacting_z))
+        tray = jg.build_insert(active_top)
+        self.assertTrue(inside(tray, 0, -48.45, 7.9999))  # wall stays at the top surface
+        self.assertFalse(inside(tray, 0, -48.08, 7.9999))  # PCB slot is open
+
+        # Preflighting a thin PCB's relief reuses the compact top footprint;
+        # it must not accidentally test the old bevel or transform the peer twice.
+        relief = dict(active_top, pcb_thickness=0.5, component_relief_enabled=True,
+                      component_relief_regions=[{"id": "chip", "shape": "rect", "x": 0, "y": 0,
+                                                 "width": 4, "height": 4, "depth": 2}])
+        self.assertTrue(jg.validate_component_relief(relief)["valid"])
+        self.assertTrue(inside(jg.build_insert(relief), 0, -48.45, 7.9))
+
+        for p in (active_top, active_bottom):
+            too_wide = dict(p, window_gap=0.5)
+            self.assertFalse(jg.validate_component_relief(too_wide)["valid"])
+            with self.assertRaisesRegex(ValueError, "压紧"):
+                jg.build_base(too_wide)
+            too_small = dict(p, stencil_lip=1.2)
+            self.assertFalse(jg.validate_component_relief(too_small)["valid"])
+
+    def test_peer_requires_an_active_placement(self):
+        raw = params(pcb_placement_peer={"x": 5, "y": 0, "quarter": 0})
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+        with self.assertRaises(ValueError):
+            jg.build_base(raw)
+
+    def test_rejects_peer_that_leaves_no_usable_grip(self):
+        raw = params(pcb_placement={"x": 5, "y": 0, "quarter": 0},
+                     pcb_placement_peer={"x": 13, "y": 0, "quarter": 0})
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+        with self.assertRaisesRegex(ValueError, "压紧"):
+            jg.build_cover(raw)
+
+    def test_grip_uses_the_base_bevel_on_the_sheet_contact_face(self):
+        # Nominal edge overlap is 1.8 mm. The A cover is still wide enough,
+        # but after the B base's 1 mm bevel the actual band is only 0.8 mm.
+        unsafe = params(stencil_lip=2.3, pcb_placement={"x": 2, "y": 0, "quarter": 0})
+        self.assertFalse(jg.validate_component_relief(unsafe)["valid"])
+        safe = dict(unsafe, stencil_lip=2.5)
+        self.assertTrue(jg.validate_component_relief(safe)["valid"])
+
+    def test_off_centre_board_can_fit_the_sheet_but_leave_too_little_grip(self):
+        raw = params(pcb_placement={"x": 14.9, "y": 14.9, "quarter": 0})
+        self.assertLess(14.9 + raw["pcb_size_x"] / 2, raw["stencil_size_x"] / 2)
+        self.assertLess(14.9 + raw["pcb_size_y"] / 2, raw["stencil_size_y"] / 2)
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+        for build in (jg.build_insert, jg.build_base, jg.build_cover):
+            with self.subTest(builder=build.__name__), self.assertRaisesRegex(ValueError, "压紧"):
+                build(raw)
+
+
 if __name__ == "__main__":
     unittest.main()

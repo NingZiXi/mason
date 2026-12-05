@@ -1,74 +1,117 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, toRaw, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useConfigStore } from '../stores/config';
 import type { JigPrintSide } from '../lib/component-relief';
 import type { PadPolygon } from '../lib/gerber/pads';
+import { rgbaToGray, type GrayImage, type Quad, type StencilPhotoInput, type StencilPhotoResult } from '../lib/stencil-align';
 import {
-  alignStencilPhoto, jigPlacementFromInstance, orderCorners, photoMapper, rgbaToGray, StencilPhotoError,
-  type BoardInstance, type GrayImage, type Quad, type StencilPhotoResult,
-} from '../lib/stencil-align';
-import type { BoardPlacement, StencilPlacementPlans } from '../lib/stencil-placement';
+  assessAutoPlacement, boardPointInPhoto, calibrationSeed, flipPhotoPlacement, photoCalibrationMap,
+  placePhotoCenter, placementFitsPhoto, resolvePhotoPlans, rotatePhotoPlacement,
+} from '../lib/stencil-align/calibration';
+import type { CalibrationError, CalibrationReply } from '../lib/stencil-align/calibration.worker';
+import type { Vec2 } from '../lib/stencil-align/homography';
+import { boardOutlineForPlacement, emptyPlacementPlans, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
 
-const props = defineProps<{ modelValue: boolean }>();
+const props = defineProps<{ modelValue: boolean; sharedSheet?: boolean }>();
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>();
 const store = useConfigStore();
 const { t } = useI18n();
 const c = computed(() => store.config);
-
-/** Photos are analysed at most this large; the stencil still spans plenty of pixels. */
 const MAX_PHOTO_DIM = 3000;
-/** Warn when the openings suggest a stencil size this far from the entered one. */
-const SCALE_WARNING = 0.03;
-const ANGLE_WARNING = (2 * Math.PI) / 180;
-const SIDES: JigPrintSide[] = ['top', 'bottom'];
+const FINE_STEP = .1;
 
-type ErrorCode = 'stencilNotFound' | 'noMatch' | 'noPads' | 'load';
 const fileInput = ref<HTMLInputElement | null>(null);
 const svg = ref<SVGSVGElement | null>(null);
 const photoUrl = ref<string | null>(null);
 const photo = shallowRef<GrayImage | null>(null);
-const quad = ref<Quad | null>(null);
+const quad = shallowRef<Quad | null>(null);
 const result = shallowRef<StencilPhotoResult | null>(null);
 const selection = ref<Record<JigPrintSide, number | null>>({ top: null, bottom: null });
-const error = ref<ErrorCode | null>(null);
+const manualConfirmed = ref<StencilPlacementPlans>(emptyPlacementPlans());
+const editor = shallowRef<{ side: JigPrintSide; placement: BoardPlacement } | null>(null);
+const error = ref<CalibrationError | 'load' | 'corners' | null>(null);
 const busy = ref(false);
-// Sizes used for the current result; a later settings change needs a new match.
-const sheet = ref({ x: c.value.stencilSizeX, y: c.value.stencilSizeY });
+const contextChanged = ref(false);
+const cornersNeedConfirmation = ref(false);
+const sheet = computed(() => ({ x: c.value.stencilSizeX, y: c.value.stencilSizeY }));
+const map = computed(() => quad.value ? photoCalibrationMap(quad.value, sheet.value.x, sheet.value.y) : null);
+let operation = 0;
+let worker: Worker | null = null;
 
-function close() { emit('update:modelValue', false); }
+type Drag = { id: number; corner: number } | { id: number; side: JigPrintSide; delta: Vec2 };
+const dragging = shallowRef<Drag | null>(null);
+function cancelOperation() {
+  operation++;
+  worker?.terminate();
+  worker = null;
+  busy.value = false;
+  dragging.value = null;
+}
+function forgetFit() {
+  result.value = null;
+  selection.value = { top: null, bottom: null };
+  manualConfirmed.value = emptyPlacementPlans();
+  editor.value = null;
+}
 function revokePhoto() {
   if (photoUrl.value) URL.revokeObjectURL(photoUrl.value);
   photoUrl.value = null;
 }
-onBeforeUnmount(revokePhoto);
-watch(() => props.modelValue, open => { if (!open) dragging.value = null; });
+function clearSession() {
+  cancelOperation();
+  revokePhoto();
+  forgetFit();
+  photo.value = null;
+  quad.value = null;
+  error.value = null;
+  contextChanged.value = false;
+  cornersNeedConfirmation.value = false;
+}
+function close() { clearSession(); emit('update:modelValue', false); }
+onBeforeUnmount(clearSession);
+watch(() => props.modelValue, open => { if (!open) clearSession(); }, { flush: 'sync' });
+// Both review revisions change on import even when the file has the same name.
+// Array identities also catch a change to the selected panel variant or pads.
+watch(() => [store.outlineReviewRevision, store.stencilSizeReviewRevision, store.gerberImporting,
+  c.value.pcbOutlinePoints, c.value.stencilPadsTop, c.value.stencilPadsBottom, props.sharedSheet], () => {
+  if (!props.modelValue) return;
+  const hadWork = !!photo.value || busy.value || contextChanged.value;
+  clearSession();
+  contextChanged.value = hadWork;
+});
+const canOperate = () => props.modelValue && !store.gerberImporting;
 
 async function loadFile(file: File) {
+  clearSession();
+  if (!canOperate()) return;
+  const token = operation;
   busy.value = true;
-  error.value = null;
-  result.value = null;
   try {
-    // createImageBitmap honours EXIF orientation, so analysis and display agree.
+    // EXIF orientation applies to both analysis and display.
     const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, MAX_PHOTO_DIM / Math.max(bitmap.width, bitmap.height));
-    const w = Math.round(bitmap.width * scale), h = Math.round(bitmap.height * scale);
-    const canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-    ctx.drawImage(bitmap, 0, 0, w, h);
-    bitmap.close();
-    photo.value = rgbaToGray(ctx.getImageData(0, 0, w, h).data, w, h);
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-    revokePhoto();
-    photoUrl.value = blob ? URL.createObjectURL(blob) : null;
-    quad.value = null;
+    try {
+      if (token !== operation || !canOperate()) return;
+      const scale = Math.min(1, MAX_PHOTO_DIM / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Could not decode stencil photo');
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const gray = rgbaToGray(ctx.getImageData(0, 0, w, h).data, w, h);
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', .92));
+      if (token !== operation || !canOperate()) return;
+      if (!blob) throw new Error('Could not display stencil photo');
+      photoUrl.value = URL.createObjectURL(blob);
+      photo.value = gray;
+    } finally { bitmap.close(); }
   } catch {
-    error.value = 'load';
-    busy.value = false;
+    if (token === operation) { error.value = 'load'; busy.value = false; }
     return;
   }
-  await detect();
+  detect();
 }
 
 function onFileChange(event: Event) {
@@ -78,152 +121,219 @@ function onFileChange(event: Event) {
   if (file) void loadFile(file);
 }
 
-function boardSize() {
-  const pts = c.value.pcbOutlinePoints;
-  if (pts.length < 3) return { width: c.value.pcbSizeX, height: c.value.pcbSizeY };
-  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-  return { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+const outline = computed(() => boardOutlineForPlacement(c.value));
+const boardSize = computed(() => {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of outline.value) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  return { width: maxX - minX, height: maxY - minY };
+});
+function padsFor(side: JigPrintSide): readonly PadPolygon[] {
+  return side === 'top' ? c.value.stencilPadsTop : c.value.stencilPadsBottom;
 }
 
-/** Match on the next frame so the busy state paints first (detection takes ~1 s). */
-async function detect(manualQuad?: Quad) {
+function detect(corners?: Quad) {
   const image = photo.value;
-  if (!image) return;
+  if (!image || !canOperate()) return;
+  cancelOperation();
+  forgetFit();
+  if (corners && !photoCalibrationMap(corners, sheet.value.x, sheet.value.y)) {
+    error.value = 'corners';
+    cornersNeedConfirmation.value = true;
+    return;
+  }
   busy.value = true;
   error.value = null;
-  await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-  sheet.value = { x: c.value.stencilSizeX, y: c.value.stencilSizeY };
-  const { width, height } = boardSize();
-  try {
-    const found = alignStencilPhoto({
-      image, stencilSizeX: sheet.value.x, stencilSizeY: sheet.value.y,
-      topPads: c.value.stencilPadsTop, bottomPads: c.value.stencilPadsBottom,
-      boardWidth: width, boardHeight: height, quad: manualQuad,
-    });
+  const token = operation;
+  const onResult = ({ quad: detected, result: found, error: detectionError }: CalibrationReply) => {
+    if (token !== operation || !canOperate()) return;
+    worker?.terminate();
+    worker = null;
+    const mx = image.width * .15, my = image.height * .15;
+    quad.value = detected ?? [[mx, my], [image.width - mx, my], [image.width - mx, image.height - my], [mx, image.height - my]];
     result.value = found;
-    quad.value = found.quad;
-    selection.value = { top: found.top.length ? 0 : null, bottom: found.bottom.length ? 0 : null };
-  } catch (e) {
-    result.value = null;
-    if (!(e instanceof StencilPhotoError)) throw e;
-    error.value = e.code;
-    // Keep the user's corners; otherwise offer a starting frame to drag into place.
-    if (!manualQuad) {
-      const mx = image.width * 0.15, my = image.height * 0.15;
-      quad.value = [[mx, my], [image.width - mx, my], [image.width - mx, image.height - my], [mx, image.height - my]];
-    }
-  } finally {
+    error.value = detectionError;
+    cornersNeedConfirmation.value = !detected;
+    selection.value = { top: found?.top.length ? 0 : null, bottom: found?.bottom.length ? 0 : null };
     busy.value = false;
-  }
+  };
+  try {
+    worker = new Worker(new URL('../lib/stencil-align/calibration.worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = (event: MessageEvent<CalibrationReply>) => onResult(event.data);
+    worker.onerror = () => onResult({ quad: corners ?? null, result: null, error: 'analysis' });
+    worker.onmessageerror = () => onResult({ quad: corners ?? null, result: null, error: 'analysis' });
+    // No reactive objects are sent. The image stays available for corner corrections.
+    worker.postMessage({ image, stencilSizeX: sheet.value.x, stencilSizeY: sheet.value.y,
+      topPads: toRaw(padsFor('top')), bottomPads: toRaw(padsFor('bottom')),
+      boardWidth: boardSize.value.width, boardHeight: boardSize.value.height, quad: corners,
+    } satisfies StencilPhotoInput);
+  } catch { onResult({ quad: corners ?? null, result: null, error: 'analysis' }); }
 }
 
-// Corner editing: drag a handle, then match again with the corrected sheet.
-const dragging = ref<number | null>(null);
-function svgPoint(event: PointerEvent): [number, number] | null {
+const cornersReady = computed(() => !!map.value && !(dragging.value && 'corner' in dragging.value)
+  && error.value !== 'stencilNotFound' && error.value !== 'corners');
+function confirmCorners() {
+  if (!quad.value || !map.value) return;
+  cornersNeedConfirmation.value = false;
+  detect(quad.value);
+}
+
+function svgPoint(event: PointerEvent): Vec2 | null {
   const matrix = svg.value?.getScreenCTM();
   if (!matrix) return null;
   const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
   return [p.x, p.y];
 }
-function startDrag(index: number, event: PointerEvent) {
-  if (busy.value) return;
-  dragging.value = index;
+function startCornerDrag(index: number, event: PointerEvent) {
+  if (busy.value || dragging.value || event.button !== 0) return;
+  dragging.value = { id: event.pointerId, corner: index };
   (event.currentTarget as Element).setPointerCapture(event.pointerId);
 }
+function startBoardDrag(side: JigPrintSide, event: PointerEvent) {
+  if (busy.value || dragging.value || event.button !== 0 || editor.value?.side !== side || !map.value) return;
+  const px = svgPoint(event);
+  if (!px) return;
+  const [x, y] = map.value.photoToSheet(px);
+  const [cx, cy] = boardPointInPhoto(editor.value.placement, side, [0, 0]);
+  dragging.value = { id: event.pointerId, side, delta: [cx - x, cy - y] };
+  (event.currentTarget as Element).setPointerCapture(event.pointerId);
+}
+function updateDraft(center: Vec2) {
+  if (!editor.value || !center.every(Number.isFinite)) return;
+  editor.value = { ...editor.value, placement: placePhotoCenter(editor.value.placement, center) };
+}
 function moveDrag(event: PointerEvent) {
-  if (dragging.value === null || !quad.value || !photo.value) return;
+  const drag = dragging.value;
+  if (!drag || drag.id !== event.pointerId || !quad.value || !photo.value) return;
   const p = svgPoint(event);
   if (!p) return;
-  const next = [...quad.value] as Quad;
-  next[dragging.value] = [Math.max(0, Math.min(photo.value.width, p[0])), Math.max(0, Math.min(photo.value.height, p[1]))];
-  quad.value = next;
+  if ('corner' in drag) {
+    const next = [...quad.value] as Quad;
+    next[drag.corner] = [Math.max(0, Math.min(photo.value.width, p[0])), Math.max(0, Math.min(photo.value.height, p[1]))];
+    quad.value = next;
+  } else if (map.value) {
+    const [x, y] = map.value.photoToSheet(p);
+    updateDraft([x + drag.delta[0], y + drag.delta[1]]);
+  }
 }
-function endDrag() {
-  if (dragging.value === null || !quad.value) return;
+function endDrag(event: PointerEvent) {
+  const drag = dragging.value;
+  if (!drag || drag.id !== event.pointerId || !quad.value) return;
   dragging.value = null;
-  void detect(orderCorners(quad.value, sheet.value.x / sheet.value.y));
+  if ('corner' in drag) detect(quad.value);
 }
 
 const handleRadius = computed(() => photo.value ? Math.max(photo.value.width, photo.value.height) / 110 : 10);
-const strokeWidth = computed(() => handleRadius.value / 4);
-
-function padsFor(side: JigPrintSide): readonly PadPolygon[] {
-  return side === 'top' ? c.value.stencilPadsTop : c.value.stencilPadsBottom;
+const layers = computed(() => STENCIL_SIDES.map(side => {
+  const pads = padsFor(side).filter(pad => pad.polarity === 'D');
+  const parts = pads.flatMap(pad => pad.parts.filter(part => part.polarity === 'D' && part.points.length >= 3));
+  const centers = pads.map(pad => [pad.cx, pad.cy] as const);
+  const items = (result.value?.[side] ?? []).map((instance, index) => ({ index, instance, ...assessAutoPlacement(instance, side, centers) }));
+  return { side, parts, items };
+}));
+function selectedFor(side: JigPrintSide) {
+  return layers.value[side === 'top' ? 0 : 1].items.find(item => item.index === selection.value[side]);
+}
+function chooseCopy(side: JigPrintSide, index: number) {
+  if (editor.value?.side === side) editor.value = null;
+  manualConfirmed.value[side] = null;
+  selection.value[side] = selection.value[side] === index ? null : index;
+}
+function fits(placement: BoardPlacement, side: JigPrintSide) {
+  return placementFitsPhoto(placement, side, outline.value, sheet.value.x, sheet.value.y);
+}
+const canCalibrate = computed(() => canOperate() && !busy.value && cornersReady.value && !cornersNeedConfirmation.value);
+const updates = computed<StencilPlacementPlans>(() => {
+  if (!canCalibrate.value || dragging.value) return emptyPlacementPlans();
+  const eligible = (side: JigPrintSide) => {
+    if (editor.value?.side === side) return null;
+    const manual = manualConfirmed.value[side];
+    if (manual && fits(manual, side)) return manual;
+    const auto = selectedFor(side);
+    return auto && !auto.requiresCalibration && fits(auto.placement, side) ? auto.placement : null;
+  };
+  return { top: eligible('top'), bottom: eligible('bottom') };
+});
+const existing = (side: JigPrintSide) => props.sharedSheet ? c.value.stencilPlacements[side] : null;
+function status(side: JigPrintSide) {
+  if (editor.value?.side === side) return 'statusCalibrate';
+  if (manualConfirmed.value[side]) return 'statusManual';
+  if (updates.value[side]) return 'statusPhotoMatch';
+  if (existing(side)) return 'statusPhotoSaved';
+  return 'statusCalibrate';
 }
 
-/** SVG path of one copy's openings and board outline in photo pixels. */
-function overlay(instance: BoardInstance, side: JigPrintSide) {
-  if (!quad.value) return { pads: '', outline: '' };
-  const { x: sx, y: sy } = sheet.value;
-  const map = photoMapper(quad.value, sx, sy);
-  const cos = Math.cos(instance.rotation) * instance.scale, sin = Math.sin(instance.rotation) * instance.scale;
-  const ring = (points: ReadonlyArray<readonly [number, number]>) => 'M' + points.map(([x, y]) => {
-    const mx = instance.mirrored ? -x : x;
-    const [px, py] = map([cos * mx - sin * y + instance.x + sx / 2, sy / 2 - (sin * mx + cos * y + instance.y)]);
-    return `${px.toFixed(1)},${py.toFixed(1)}`;
-  }).join('L') + 'Z';
-  const pads = padsFor(side).filter(pad => pad.polarity === 'D')
-    .flatMap(pad => pad.parts.filter(part => part.polarity === 'D' && part.points.length >= 3).map(part => ring(part.points))).join('');
-  const w = c.value.pcbSizeX / 2, h = c.value.pcbSizeY / 2;
-  const outline = ring(c.value.pcbOutlinePoints.length >= 3 ? c.value.pcbOutlinePoints : [[-w, -h], [w, -h], [w, h], [-w, h]]);
-  return { pads, outline };
+function startManual(side: JigPrintSide) {
+  if (!canCalibrate.value || dragging.value) return;
+  const other = side === 'top' ? 'bottom' : 'top';
+  const peer = updates.value[other] ?? selectedFor(other)?.placement ?? existing(other);
+  const seed = calibrationSeed(peer, sheet.value.x, sheet.value.y, boardSize.value.width, boardSize.value.height);
+  editor.value = { side, placement: manualConfirmed.value[side] ?? selectedFor(side)?.placement ?? existing(side) ?? seed };
+}
+const draftFits = computed(() => !!editor.value && fits(editor.value.placement, editor.value.side));
+function moveBy(dx: number, dy: number) {
+  if (!editor.value) return;
+  const [x, y] = boardPointInPhoto(editor.value.placement, editor.value.side, [0, 0]);
+  updateDraft([x + dx, y + dy]);
+}
+function changeOrientation(transform: (p: BoardPlacement) => BoardPlacement) {
+  if (!editor.value) return;
+  editor.value = { ...editor.value, placement: transform(editor.value.placement) };
+}
+function draftKey(event: KeyboardEvent) {
+  const amount = event.shiftKey ? 1 : FINE_STEP;
+  const directions: Partial<Record<string, Vec2>> = { ArrowLeft: [-amount, 0], ArrowRight: [amount, 0], ArrowUp: [0, amount], ArrowDown: [0, -amount] };
+  const move = directions[event.key];
+  if (!move || !editor.value) return;
+  event.preventDefault();
+  moveBy(...move);
+}
+function confirmManual() {
+  if (!editor.value || !draftFits.value || !canCalibrate.value || dragging.value) return;
+  manualConfirmed.value[editor.value.side] = editor.value.placement;
+  selection.value[editor.value.side] = null;
+  editor.value = null;
 }
 
 const overlays = computed(() => {
-  const found = result.value;
-  if (!found) return [];
-  return SIDES.flatMap(side => found[side].map((instance, index) => ({
-    key: `${side}-${index}`, side, selected: selection.value[side] === index, ...overlay(instance, side),
-  })));
+  const project = map.value?.sheetToPhoto;
+  if (!project || !cornersReady.value || cornersNeedConfirmation.value) return [];
+  return layers.value.flatMap(({ side, parts, items }) => {
+    const draft = editor.value?.side === side ? editor.value.placement : null;
+    const confirmed = manualConfirmed.value[side];
+    const saved = existing(side);
+    const sources = draft || confirmed ? [{ key: 'manual', placement: (draft ?? confirmed)!, selected: true, draggable: !!draft }]
+      : items.length ? items.map(item => ({ key: String(item.index), placement: item.placement,
+        selected: item.index === selection.value[side], draggable: false }))
+      : saved ? [{ key: 'saved', placement: saved, selected: true, draggable: false }] : [];
+    return sources.map(({ key, placement, selected, draggable }) => {
+      const ring = (points: ReadonlyArray<readonly [number, number]>) => 'M' + points.map(point => {
+        const [x, y] = project(boardPointInPhoto(placement, side, point));
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join('L') + 'Z';
+      return { key: `${side}-${key}`, side, selected, draggable, outline: ring(outline.value),
+        pads: parts.map(part => ring(part.points) + (part.holes?.map(ring).join('') ?? '')).join('') };
+    });
+  });
 });
-
-function toPlacement(instance: BoardInstance, side: JigPrintSide): BoardPlacement {
-  const j = jigPlacementFromInstance(instance, side);
-  const round = (v: number) => Math.round(v * 100) / 100 || 0;
-  return { x: round(j.x), y: round(j.y), quarter: j.quarter, ...(j.stencilFlipped ? { stencilFlipped: true } : {}) };
-}
-
-const copies = computed(() => {
-  const found = result.value;
-  if (!found) return null;
-  return SIDES.map(side => ({
-    side,
-    hasPads: padsFor(side).length > 0,
-    items: found[side].map((instance, index) => {
-      const placement = toPlacement(instance, side);
-      const angle = jigPlacementFromInstance(instance, side).angleError;
-      return { index, instance, placement, tilted: Math.abs(angle) > ANGLE_WARNING, angle: (angle * 180 / Math.PI).toFixed(1) };
-    }),
-  }));
-});
-
-/** Openings span the board, so a large, well-matched copy measures the sheet scale. */
 const scaleWarning = computed(() => {
   const found = result.value;
   if (!found) return null;
   const reference = [...found.top, ...found.bottom].filter(i => i.inliers >= 8).sort((a, b) => b.inliers - a.inliers)[0];
-  if (!reference || Math.abs(reference.scale - 1) <= SCALE_WARNING) return null;
+  if (!reference || Math.abs(reference.scale - 1) <= .03) return null;
   return { x: (sheet.value.x / reference.scale).toFixed(0), y: (sheet.value.y / reference.scale).toFixed(0) };
 });
-
-const canApply = computed(() => !busy.value && !!result.value
-  && (selection.value.top !== null || selection.value.bottom !== null));
-
+const canApply = computed(() => canCalibrate.value && !editor.value && !!(updates.value.top || updates.value.bottom));
 function apply() {
-  const found = result.value;
-  if (!found) return;
-  const current = c.value.stencilPlacements;
-  const plans: StencilPlacementPlans = { top: current.top, bottom: current.bottom };
-  for (const side of SIDES) {
-    const index = selection.value[side];
-    if (index !== null && found[side][index]) plans[side] = toPlacement(found[side][index], side);
-  }
+  if (!canApply.value) return;
+  const changes = updates.value;
+  const plans = resolvePhotoPlans(c.value.stencilPlacements, changes);
+  if (!plans) return;
   store.setStencilPlacements(plans);
-  // Show the side that was found when the current one has no copy on this sheet.
-  if (selection.value[c.value.jigPrintSide] === null) {
-    const other = SIDES.find(side => selection.value[side] !== null);
-    if (other) c.value.jigPrintSide = other;
-  }
+  const side = c.value.jigPrintSide;
+  if (!plans[side]) c.value.jigPrintSide = changes.top ? 'top' : 'bottom';
   close();
 }
 const signed = (v: number) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
@@ -231,62 +341,101 @@ const signed = (v: number) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
 
 <template>
   <el-dialog :model-value="modelValue" :title="t('placement.dialogTitle')" class="stencil-photo-dialog"
-    width="920px" append-to-body align-center :close-on-click-modal="false" :z-index="3200"
+    width="960px" append-to-body align-center :close-on-click-modal="false" :z-index="3200"
     @update:model-value="(value: boolean) => value || close()">
     <div class="photo-align">
       <p class="intro">{{ t('placement.dialogIntro') }}</p>
       <input ref="fileInput" type="file" accept="image/*" hidden @change="onFileChange" />
 
-      <button v-if="!photoUrl" type="button" class="photo-drop" :disabled="busy" @click="fileInput?.click()">
-        <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
-          <path d="M3.5 7.5h3.5l1.8-2.5h6.4l1.8 2.5h3.5v11h-17z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-          <circle cx="12" cy="13" r="3.3" fill="none" stroke="currentColor" stroke-width="1.4" />
-        </svg>
-        <span>{{ t('placement.choosePhoto') }}</span>
-      </button>
+      <template v-if="!photoUrl">
+        <button type="button" class="photo-drop" :disabled="busy || store.gerberImporting" @click="fileInput?.click()">
+          <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
+            <path d="M3.5 7.5h3.5l1.8-2.5h6.4l1.8 2.5h3.5v11h-17z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            <circle cx="12" cy="13" r="3.3" fill="none" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+          <span>{{ t(busy ? 'placement.detecting' : 'placement.choosePhoto') }}</span>
+        </button>
+        <p v-if="contextChanged" class="result-warning" role="status">{{ t('placement.photoContextChanged') }}</p>
+        <p v-if="error" class="result-error" role="alert">{{ t(`placement.errors.${error}`) }}</p>
+      </template>
 
       <div v-else class="workspace">
         <div class="photo-frame" :class="{ busy }">
           <svg v-if="photo" ref="svg" :viewBox="`0 0 ${photo.width} ${photo.height}`" class="photo-svg"
-            @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="endDrag">
+            @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag">
             <image :href="photoUrl" x="0" y="0" :width="photo.width" :height="photo.height" />
-            <g v-for="o in overlays" :key="o.key" class="copy-overlay" :class="[o.side, { selected: o.selected }]"
-              :style="{ strokeWidth: strokeWidth }">
-              <path :d="o.outline" class="copy-outline" />
+            <g v-for="o in overlays" :key="o.key" class="copy-overlay" :class="[o.side, { selected: o.selected, draggable: o.draggable }]">
+              <path :d="o.outline" class="copy-outline" @pointerdown="startBoardDrag(o.side, $event)" />
               <path :d="o.pads" class="copy-pads" />
             </g>
-            <g v-if="quad" class="sheet-quad" :style="{ strokeWidth: strokeWidth * 1.5 }">
+            <g v-if="quad" class="sheet-quad">
               <path :d="`M${quad.map(p => p.join(',')).join('L')}Z`" />
               <circle v-for="(p, i) in quad" :key="i" :cx="p[0]" :cy="p[1]" :r="handleRadius" class="corner-handle"
-                :aria-label="t('placement.cornerHandle', { n: i + 1 })"
-                @pointerdown="startDrag(i, $event)" />
+                :aria-label="t('placement.cornerHandle', { n: i + 1 })" @pointerdown="startCornerDrag(i, $event)" />
             </g>
           </svg>
           <div v-if="busy" class="busy-overlay" aria-live="polite">{{ t('placement.detecting') }}</div>
         </div>
 
-        <aside class="results" aria-live="polite">
-          <p class="sheet-size">{{ t('placement.sheetSize', { x: sheet.x, y: sheet.y }) }}</p>
-          <p class="corners-hint">{{ t('placement.cornersHint') }}</p>
-          <p v-if="error" class="result-error" role="alert">{{ t(`placement.errors.${error}`) }}</p>
-          <p v-if="scaleWarning" class="result-warning">{{ t('placement.scaleWarning', scaleWarning) }}</p>
+        <aside class="results" :aria-busy="busy">
+          <div class="photo-reference">
+            <p class="sheet-size">{{ t('placement.sheetSize', { x: sheet.x, y: sheet.y }) }}</p>
+            <p class="corners-hint">{{ t('placement.cornersHint') }}</p>
+            <p v-if="error" class="result-error" role="status">{{ t(`placement.errors.${error}`) }}</p>
+            <p v-if="scaleWarning" class="result-warning">{{ t('placement.scaleWarning', scaleWarning) }}</p>
+            <button v-if="cornersNeedConfirmation" type="button" class="secondary" :disabled="busy || !map || !!dragging"
+              @click="confirmCorners">{{ t('placement.confirmCorners') }}</button>
+          </div>
 
-          <template v-if="copies">
-            <section v-for="group in copies" :key="group.side" class="side-results" :class="group.side">
+          <section v-for="group in layers" :key="group.side" class="side-results" :class="group.side">
+            <div class="side-heading">
               <h3>{{ t(`placement.${group.side}Copies`) }}</h3>
-              <p v-if="!group.hasPads" class="none">{{ t('placement.noLayer') }}</p>
-              <p v-else-if="!group.items.length" class="none">{{ t('placement.notFound') }}</p>
-              <button v-for="item in group.items" :key="item.index" type="button" class="copy-choice"
-                :class="{ active: selection[group.side] === item.index }" :aria-pressed="selection[group.side] === item.index"
-                @click="selection[group.side] = selection[group.side] === item.index ? null : item.index">
-                <strong>{{ t('placement.copy', { n: item.index + 1 }) }}</strong>
-                <span>{{ t('placement.copyDetail', { matched: item.instance.inliers, total: item.instance.total,
-                  x: signed(item.placement.x), y: signed(item.placement.y), angle: item.placement.quarter * 90 }) }}</span>
-                <span v-if="item.placement.stencilFlipped" class="flip">{{ t('placement.flipNote') }}</span>
-                <span v-if="item.tilted" class="flip">{{ t('placement.angleWarning', { deg: item.angle }) }}</span>
-              </button>
-            </section>
-          </template>
+              <span class="photo-status" :class="{ ready: status(group.side) !== 'statusCalibrate' }">
+                {{ t(`placement.${status(group.side)}`) }}
+              </span>
+            </div>
+            <p v-if="!group.parts.length" class="none">{{ t('placement.noLayer') }}</p>
+            <p v-else-if="result && !group.items.length && !updates[group.side] && editor?.side !== group.side" class="none">
+              {{ t('placement.notFound') }}
+            </p>
+            <button v-for="item in group.items" :key="item.index" type="button" class="copy-choice"
+              :class="{ active: selection[group.side] === item.index }" :aria-pressed="selection[group.side] === item.index"
+              :disabled="busy || !!dragging" @click="chooseCopy(group.side, item.index)">
+              <strong>{{ t('placement.copy', { n: item.index + 1 }) }}</strong>
+              <span>{{ t('placement.copyDetail', { matched: item.instance.inliers, total: item.instance.total,
+                x: signed(item.placement.x), y: signed(item.placement.y), angle: item.placement.quarter * 90 }) }}</span>
+              <span v-if="item.requiresCalibration" class="flip">
+                {{ t('placement.photoMatchReview', { mm: item.maxDisplacement.toFixed(2) }) }}
+              </span>
+              <span v-else-if="!fits(item.placement, group.side)" class="flip">{{ t('placement.photoOutside') }}</span>
+              <span v-if="item.placement.stencilFlipped" class="flip">{{ t('placement.flipNote') }}</span>
+            </button>
+
+            <div v-if="editor?.side === group.side" class="manual-editor" @keydown="draftKey">
+              <p>{{ t(group.parts.length ? 'placement.manualPhotoHint' : 'placement.manualPhotoNoPads') }}</p>
+              <div class="manual-controls">
+                <button type="button" class="secondary" @click="changeOrientation(rotatePhotoPlacement)">{{ t('placement.rotatePhoto') }}</button>
+                <button type="button" class="secondary" :aria-pressed="!!editor.placement.stencilFlipped"
+                  @click="changeOrientation(flipPhotoPlacement)">{{ t('placement.flipPhoto') }}</button>
+              </div>
+              <div class="manual-nudge" role="group" :aria-label="t('placement.nudgePhoto')">
+                <button type="button" class="secondary" :aria-label="t('placement.photoMoveLeft')" @click="moveBy(-FINE_STEP, 0)">←</button>
+                <button type="button" class="secondary" :aria-label="t('placement.photoMoveUp')" @click="moveBy(0, FINE_STEP)">↑</button>
+                <button type="button" class="secondary" :aria-label="t('placement.photoMoveDown')" @click="moveBy(0, -FINE_STEP)">↓</button>
+                <button type="button" class="secondary" :aria-label="t('placement.photoMoveRight')" @click="moveBy(FINE_STEP, 0)">→</button>
+              </div>
+              <p v-if="editor.placement.stencilFlipped" class="result-warning">{{ t('placement.flipNote') }}</p>
+              <p v-if="!draftFits" class="result-warning">{{ t('placement.photoOutside') }}</p>
+              <div class="manual-actions">
+                <button type="button" class="secondary" @click="editor = null">{{ t('placement.cancel') }}</button>
+                <button type="button" class="secondary confirm" :disabled="!draftFits || !!dragging" @click="confirmManual">
+                  {{ t('placement.confirmPhotoSide') }}
+                </button>
+              </div>
+            </div>
+            <button v-else type="button" class="secondary manual-open" :disabled="!canCalibrate || !!editor || !!dragging"
+              @click="startManual(group.side)">{{ t('placement.calibratePhotoSide') }}</button>
+          </section>
 
           <button type="button" class="secondary" :disabled="busy" @click="fileInput?.click()">{{ t('placement.replacePhoto') }}</button>
         </aside>
@@ -340,6 +489,23 @@ const signed = (v: number) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
 .copy-choice .flip { color: var(--el-color-warning, #b7791f); }
 .secondary { align-self: flex-start; padding: 6px 10px; border: 1px solid var(--surface-line); border-radius: var(--radius-control); background: transparent; color: var(--text-default); font: inherit; cursor: pointer; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.photo-reference { display: grid; gap: 5px; }
+.side-results { padding: 10px; border: 1px solid var(--surface-line); border-radius: var(--radius-control); }
+.side-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.side-heading h3 { margin: 0; }
+.photo-status { padding: 2px 6px; border-radius: var(--radius-full); background: var(--surface-well); color: var(--text-warning, #a05c06); font-size: 11px; }
+.photo-status.ready { color: var(--text-brand); }
+.copy-overlay .copy-pads { pointer-events: none; }
+.copy-overlay.draggable .copy-outline { fill: rgba(255, 255, 255, .12); cursor: grab; }
+.copy-overlay.draggable .copy-outline:active { cursor: grabbing; }
+.manual-editor { display: grid; gap: 6px; color: var(--text-secondary); }
+.manual-controls, .manual-nudge, .manual-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.manual-actions { justify-content: flex-end; }
+.manual-nudge .secondary { min-width: 36px; }
+.secondary { transition: border-color .16s ease, background-color .16s ease; }
+.secondary:hover:enabled { border-color: var(--interaction-ink); background: var(--surface-well); }
+.secondary[aria-pressed="true"], .secondary.confirm { border-color: var(--interaction-ink); color: var(--text-brand); }
+.secondary:disabled, .copy-choice:disabled { cursor: default; opacity: .6; }
 </style>
 
 <style>

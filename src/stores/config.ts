@@ -16,7 +16,7 @@ import { useParameterHistory } from "../composables/useParameterHistory";
 import { setPadOverrides, setPadScales, type ApertureOverride, type PadSide } from "../lib/pad-overrides";
 import { emptyReliefPlans, effectiveInsertHeight, materializeReliefDepths, type ComponentReliefPlans, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
 import { positioningPostLayout } from '../lib/positioning-post-layout';
-import { emptyPlacementPlans, placedBoardBounds, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
+import { activeBoardPlacement, emptyPlacementPlans, isValidPlacement, placedSlotHalfXY, sharedSlotProfile, sharedStencilSheetActive, stencilPlacementStatus, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
 
 export type AppMode = "jig" | "stencil";
 
@@ -37,6 +37,8 @@ export interface AppConfig {
   componentReliefRegions: ComponentReliefPlans;
   /** Board-specific: the board is not centred on the stencil (jig mode). */
   stencilPlacementEnabled: boolean;
+  /** One physical metal sheet carries both print faces. */
+  stencilSharedSheet: boolean;
   /** Board position on the stencil per printing side, from a stencil photo or manual entry. */
   stencilPlacements: StencilPlacementPlans;
 
@@ -170,6 +172,7 @@ export const DEFAULT: AppConfig = {
   componentReliefDepth: 3,
   componentReliefRegions: emptyReliefPlans(),
   stencilPlacementEnabled: false,
+  stencilSharedSheet: false,
   stencilPlacements: emptyPlacementPlans(),
   stencilSizeX: 100,
   stencilSizeY: 100,
@@ -283,13 +286,8 @@ export const STRUCTURE_PRESETS: StructurePreset[] = [
  *  A board placed off the stencil centre reports its reach from the jig centre,
  *  matching Python slot_half_extents: the platter stays centred and must contain it. */
 export function slotHalfXY(c: AppConfig): { hx: number; hy: number } {
-  const placed = placedBoardBounds(c);
-  if (placed) {
-    return {
-      hx: Math.max(-placed.minX, placed.maxX) + c.pcbPocketClearance,
-      hy: Math.max(-placed.minY, placed.maxY) + c.pcbPocketClearance,
-    };
-  }
+  const placed = c.appMode === 'jig' ? placedSlotHalfXY(c) : null;
+  if (placed) return placed;
   return {
     hx: c.pcbSizeX / 2 + c.pcbPocketClearance,
     hy: c.pcbSizeY / 2 + c.pcbPocketClearance,
@@ -300,19 +298,17 @@ export function slotHalfXY(c: AppConfig): { hx: number; hy: number } {
  *   唇宽对四边一致 → 上限取两轴中更紧的一侧 */
 export function stencilLipMax(c: AppConfig): number {
   const { hx, hy } = slotHalfXY(c);
-  return Math.max(
-    0,
-    Math.min(c.stencilSizeX / 2 - hx, c.stencilSizeY / 2 - hy)
-  );
+  return Math.max(0, Math.min(c.stencilSizeX / 2 - hx, c.stencilSizeY / 2 - hy) - sharedSlotProfile(c).rim);
 }
 
 /** 凸台半宽(X/Y 两轴):钢网外缘内缩一个唇宽,且不得小于 PCB 槽 */
 export function platterHalfXY(c: AppConfig): { hx: number; hy: number } {
   const { hx, hy } = slotHalfXY(c);
   const lip = c.stencilLip ?? 0;
+  const rim = sharedSlotProfile(c).rim;
   return {
-    hx: Math.max(c.stencilSizeX / 2 - lip, hx),
-    hy: Math.max(c.stencilSizeY / 2 - lip, hy),
+    hx: Math.max(c.stencilSizeX / 2 - lip, hx + rim),
+    hy: Math.max(c.stencilSizeY / 2 - lip, hy + rim),
   };
 }
 
@@ -433,6 +429,9 @@ function computeJigSize(c: AppConfig): number {
 export const useConfigStore = defineStore("config", () => {
   const config = ref<AppConfig>(JSON.parse(JSON.stringify(DEFAULT)));
   let restoringParameters = false;
+  const stencilPlacementDrafts = ref<StencilPlacementPlans>(emptyPlacementPlans());
+  const stencilPlacementHasDrafts = computed(() => sharedStencilSheetActive(config.value)
+    && !!(stencilPlacementDrafts.value.top || stencilPlacementDrafts.value.bottom));
   const historyEpoch = ref(0);
   // Session-only review, shared by the sidebar and every export format.
   // Never reuse an acknowledgement from a different board.
@@ -504,6 +503,16 @@ export const useConfigStore = defineStore("config", () => {
     return positions;
   });
 
+  // Poses are calibrated to one physical sheet. Undo restores the dimensions
+  // and both poses together; normal edits require the sheet to be confirmed again.
+  watch(() => [config.value.stencilSizeX, config.value.stencilSizeY], () => {
+    if (restoringParameters) return;
+    const c = config.value;
+    if (c.stencilSharedSheet && (c.stencilPlacements.top || c.stencilPlacements.bottom)) {
+      c.stencilPlacements = emptyPlacementPlans();
+    }
+  }, { flush: 'sync' });
+
   // 板子/钢网尺寸变化 → 自动钳制到下界:
   //   - 钢网任一轴 < 该轴板边 + 0.1 时,自动推荐 = 该轴板边 + 20(10mm 步进)
   //     —— 避免空值/默认值 0 让后续推导失真
@@ -521,9 +530,12 @@ export const useConfigStore = defineStore("config", () => {
       config.value.stencilLip,
       config.value.windowGap,
       config.value.stencilPlacementEnabled,
+      config.value.stencilSharedSheet,
       config.value.stencilPlacements,
       config.value.jigPrintSide,
       config.value.pcbOutlinePoints,
+      config.value.baseHeight,
+      config.value.topCoverHeight,
       // 周圈螺丝与角定位柱尺寸影响夹紧下限/角柱约束,变化时重算 jigSize
       config.value.periScrewD,
       config.value.cornerScrewD,
@@ -534,10 +546,10 @@ export const useConfigStore = defineStore("config", () => {
     () => {
       if (restoringParameters) return;
       const c = config.value;
-      if (c.stencilSizeX < c.pcbSizeX + 0.1) {
+      if (!c.stencilPlacementEnabled && c.stencilSizeX < c.pcbSizeX + 0.1) {
         c.stencilSizeX = Math.ceil((c.pcbSizeX + 20) / 10) * 10;
       }
-      if (c.stencilSizeY < c.pcbSizeY + 0.1) {
+      if (!c.stencilPlacementEnabled && c.stencilSizeY < c.pcbSizeY + 0.1) {
         c.stencilSizeY = Math.ceil((c.pcbSizeY + 20) / 10) * 10;
       }
       // 唇宽四边一致:上限由更紧的一轴决定(凸台每轴都不能小于 PCB 槽)
@@ -559,6 +571,7 @@ export const useConfigStore = defineStore("config", () => {
       config.value.stencilLip,
       config.value.windowGap,
       config.value.stencilPlacementEnabled,
+      config.value.stencilSharedSheet,
       config.value.stencilPlacements,
       config.value.jigPrintSide,
     ],
@@ -605,7 +618,7 @@ export const useConfigStore = defineStore("config", () => {
     // 矩形钢网逐轴判定,报出缺口最大的那一轴
     const stencilShortX = c.pcbSizeX + 8 - c.stencilSizeX;
     const stencilShortY = c.pcbSizeY + 8 - c.stencilSizeY;
-    if (stencilShortX > 0.01 || stencilShortY > 0.01) {
+    if (!activeBoardPlacement(c) && !sharedStencilSheetActive(c) && (stencilShortX > 0.01 || stencilShortY > 0.01)) {
       const shortSide = stencilShortX >= stencilShortY ? "X" : "Y";
       const shortVal = shortSide === "X" ? c.stencilSizeX : c.stencilSizeY;
       const shortNeed = (shortSide === "X" ? c.pcbSizeX : c.pcbSizeY) + 8;
@@ -615,12 +628,9 @@ export const useConfigStore = defineStore("config", () => {
       });
     }
 
-    // A placed board must lie on the sheet, or the stencil cannot cover it.
-    const placed = c.appMode === 'jig' ? placedBoardBounds(c) : null;
-    if (placed && (placed.minX < -c.stencilSizeX / 2 - 0.01 || placed.maxX > c.stencilSizeX / 2 + 0.01
-      || placed.minY < -c.stencilSizeY / 2 - 0.01 || placed.maxY > c.stencilSizeY / 2 + 0.01)) {
-      list.push({ key: "config.warnings.placementOffSheet" });
-    }
+    const placement = stencilPlacementStatus(c);
+    if (placement === 'off-sheet') list.push({ key: 'placement.offSheet' });
+    if (placement === 'not-enough-grip') list.push({ key: 'placement.notEnoughGrip' });
 
     // 夹具必须能夹住钢网:钢网外缘落在周圈螺丝孔内侧且不碰孔壁
     // (A/B 盖与底板同尺寸,同一约束)
@@ -669,7 +679,7 @@ export const useConfigStore = defineStore("config", () => {
       });
     }
     // 凸台台阶太窄压不住钢网
-    if (c.platterMargin < 1.5) {
+    if (c.platterMargin < 1.5 && !sharedSlotProfile(c).compact) {
       list.push({
         key: "config.warnings.marginTooSmall",
         params: { m: c.platterMargin },
@@ -745,10 +755,9 @@ export const useConfigStore = defineStore("config", () => {
 
     // Relief coordinates belong to one board and must never leak to a different
     // import, panel scope or selected child board. Mode switches keep this plan.
-    if (c.pcbOutlinePoints !== v.outlinePoints) {
-      resetComponentRelief();
-      resetStencilPlacement();
-    }
+    if (c.pcbOutlinePoints !== v.outlinePoints) resetComponentRelief();
+    if (force || c.pcbOutlinePoints !== v.outlinePoints || c.pcbOutlineHoles !== v.outlineHoles
+      || c.panelMode !== selection.mode || c.panelBoardIndex !== selection.index) resetStencilPlacement();
 
     c.pcbSizeX = Math.round(v.width * 100) / 100;
     c.pcbSizeY = Math.round(v.height * 100) / 100;
@@ -870,19 +879,58 @@ export const useConfigStore = defineStore("config", () => {
   }
 
   function resetStencilPlacement() {
+    stencilPlacementDrafts.value = emptyPlacementPlans();
+    config.value.stencilSharedSheet = false;
     config.value.stencilPlacementEnabled = false;
     config.value.stencilPlacements = emptyPlacementPlans();
+  }
+
+  // Keep drafts when switching faces; a different board or sheet invalidates both.
+  watch(() => {
+    const c = config.value;
+    return [c.pcbOutlinePoints, c.stencilSizeX, c.stencilSizeY];
+  }, () => { stencilPlacementDrafts.value = emptyPlacementPlans(); }, { flush: 'sync' });
+
+  function setSharedStencilSheet(enabled: boolean) {
+    const c = config.value;
+    if (enabled === c.stencilSharedSheet) return;
+    history.breakGroup();
+    if (enabled) {
+      const prior = c.stencilPlacements;
+      c.stencilPlacements = emptyPlacementPlans();
+      stencilPlacementDrafts.value = {
+        top: prior.top ? { ...prior.top } : null,
+        bottom: prior.bottom ? { ...prior.bottom } : null,
+      };
+    } else stencilPlacementDrafts.value = emptyPlacementPlans();
+    c.stencilSharedSheet = enabled;
+  }
+
+  function setStencilPlacementDraft(side: JigPrintSide, draft: BoardPlacement | null) {
+    if (draft === null || isValidPlacement(draft)) {
+      stencilPlacementDrafts.value = { ...stencilPlacementDrafts.value, [side]: draft ? { ...draft } : null };
+    }
   }
 
   /** Replace both sides' positions at once (a photo yields both), as one undo step. */
   function setStencilPlacements(plans: StencilPlacementPlans, enable = true) {
     history.breakGroup();
-    config.value.stencilPlacements = { top: plans.top ? { ...plans.top } : null, bottom: plans.bottom ? { ...plans.bottom } : null };
+    const current = config.value.stencilPlacements;
+    const keep = (side: JigPrintSide) => !isValidPlacement(plans[side]) ? null
+      : plans[side] === current[side] ? current[side] : { ...plans[side] };
+    const next = { top: keep('top'), bottom: keep('bottom') };
+    stencilPlacementDrafts.value = {
+      top: next.top === current.top ? stencilPlacementDrafts.value.top : null,
+      bottom: next.bottom === current.bottom ? stencilPlacementDrafts.value.bottom : null,
+    };
+    config.value.stencilPlacements = next;
     if (enable) config.value.stencilPlacementEnabled = true;
   }
 
   function setStencilPlacement(side: JigPrintSide, placement: BoardPlacement | null) {
+    if (placement !== null && !isValidPlacement(placement)) return;
     const c = config.value;
+    stencilPlacementDrafts.value = { ...stencilPlacementDrafts.value, [side]: null };
     c.stencilPlacements = { ...c.stencilPlacements, [side]: placement ? { ...placement } : null };
   }
 
@@ -1015,6 +1063,7 @@ export const useConfigStore = defineStore("config", () => {
       restoringParameters = true;
       try {
         const { apertures, ...parameters } = snapshot;
+        stencilPlacementDrafts.value = emptyPlacementPlans();
         Object.assign(config.value, parameters);
         for (const side of ['top', 'bottom'] as const) {
           const overrides = new Map(apertures[side]);
@@ -1065,6 +1114,10 @@ export const useConfigStore = defineStore("config", () => {
     resetApertureOverrides,
     setComponentReliefRegions,
     setComponentReliefDefaultDepth,
+    stencilPlacementHasDrafts,
+    stencilPlacementDrafts,
+    setSharedStencilSheet,
+    setStencilPlacementDraft,
     setStencilPlacements,
     setStencilPlacement,
     panelBoards,

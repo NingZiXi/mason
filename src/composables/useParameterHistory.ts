@@ -7,7 +7,7 @@ import { apertureSnapshot, type ApertureSnapshot } from "../lib/pad-overrides";
 const HISTORY_KEYS = [...PRESET_KEYS, "pcbSizeX", "pcbSizeY", "pcbThickness",
   "stencilSizeX", "stencilSizeY", "stencilLip", "jigSize", "platterHeight", "platterMargin",
   "componentReliefEnabled", "jigPrintSide", "componentReliefRegions",
-  "stencilPlacementEnabled", "stencilPlacements"] as const;
+  "stencilPlacementEnabled", "stencilSharedSheet", "stencilPlacements"] as const;
 export type ParameterSnapshot = Pick<AppConfig, typeof HISTORY_KEYS[number]> & { apertures: ApertureSnapshot };
 // Share immutable serialized editing plans across scalar history steps. A
 // restore still receives its own decoded copy, never an object held by history.

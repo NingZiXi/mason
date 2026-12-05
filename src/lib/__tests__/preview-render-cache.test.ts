@@ -34,7 +34,7 @@ function setup() {
     let currentMeshPart = null, framedBoardOutline = null, disposed = false, renderSeq = 0, cacheGeneration = 0, renderTimer = null, cameraMotion = null;
     let parameterSettle = null, assemblyFading = false;
     const displayedPartHashes = new Map();
-    const inspectionOpen = { value: false }, hasData = { value: true };
+    const inspectionOpen = { value: false }, hasData = { value: true }, placementPending = { value: false };
     const store = { pythonDetected: true, config: { pcbOutlinePoints: [[-15,-10], [15,-10], [15,10], [-15,10]] } };
     const activePart = { value: 'insert' }, loading = { value: false }, errorMsg = { value: null };
     const retiredGeometry = new Set(), stlCache = { value: {} };
@@ -55,6 +55,7 @@ function setup() {
     clearMeasureSpy.mockClear(); resetTopology.mockClear();
     selected = ['edge A', 'edge B'];
     return { render: renderCurrent, cache, select: part => activePart.value = part,
+      waitForPlacement: () => { placementPending.value = true; },
       editOtherPart: () => wholeHash = 'whole-after-nut-change',
       importBoard: () => { store.config.pcbOutlinePoints = store.config.pcbOutlinePoints.map(point => [...point]); },
       pending: () => { loading.value = true; errorMsg.value = 'old request failed'; },
@@ -69,6 +70,7 @@ function setup() {
     editOtherPart: () => void;
     importBoard: () => void;
     pending: () => void;
+    waitForPlacement: () => void;
     inspect: () => { mesh: THREE.Mesh | null; geometry: THREE.BufferGeometry; part: Part | null;
       loading: boolean; error: string | null; selected: string[] };
     dispose: () => void;
@@ -77,6 +79,16 @@ function setup() {
 }
 
 describe('preview cache hit mesh identity', () => {
+  it('clears the previous tray without generating a centred model when the selected face is unconfirmed', async () => {
+    const preview = setup();
+    expect(preview.inspect().mesh).not.toBeNull();
+    preview.waitForPlacement();
+    expect(await preview.render()).toBe(false);
+    expect(preview.inspect()).toMatchObject({ mesh: null, part: null, loading: false, error: null });
+    expect(preview.ensurePart).not.toHaveBeenCalled();
+    preview.dispose();
+  });
+
   it('keeps the current mesh and selected measurements after another part changes', async () => {
     const preview = setup();
     const original = preview.inspect();

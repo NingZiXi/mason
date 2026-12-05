@@ -83,6 +83,9 @@ pub struct ScadParams {
     /// Board position on the stencil; omitted keeps the board centred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcb_placement: Option<PcbPlacement>,
+    /// The other printing side's slot enlarges the common frame, never this tray's cuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcb_placement_peer: Option<PcbPlacement>,
     /// 钢网外缘长/宽(mm,可为矩形)—— 独立模式。
     /// 0 = 非独立模式(钢网外框由板框+边框宽推导)
     #[serde(default)]
@@ -830,6 +833,12 @@ mod parameter_tests {
         let placed: ScadParams = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(placed.pcb_placement, Some(PcbPlacement { x: -10.5, y: 0.9, quarter: 2 }));
         assert_eq!(serde_json::to_value(placed).unwrap()["pcb_placement"], raw["pcb_placement"]);
+        raw["pcb_placement_peer"] = json!({"x": 2.0, "y": 24.5, "quarter": 1});
+        let shared = serde_json::from_value::<ScadParams>(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(shared).unwrap()["pcb_placement_peer"], raw["pcb_placement_peer"]);
+        raw["pcb_placement_peer"] = json!(null);
+        let one_side = serde_json::from_value::<ScadParams>(raw.clone()).unwrap();
+        assert!(serde_json::to_value(one_side).unwrap().get("pcb_placement_peer").is_none());
         raw["pcb_placement"] = json!(null);
         assert_eq!(serde_json::from_value::<ScadParams>(raw).unwrap().pcb_placement, None);
     }

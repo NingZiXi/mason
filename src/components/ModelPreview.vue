@@ -15,15 +15,15 @@ import { cacheStlPart, clearStlCache, type StlCacheEntry } from "../lib/stl-cach
 import { animateJigVisibility, buildJigAssembly, disposeJigAssembly, inheritJigVisibility, recolorJigAssembly,
   setJigExplosion, setJigPartsOpacity, setJigReliefInspection, setJigVisibility, stepJigVisibility } from "../lib/jig-assembly";
 import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide } from '../lib/component-relief';
-import { activeBoardPlacement } from '../lib/stencil-placement';
+import { activeBoardPlacement, sharedStencilSheetActive } from '../lib/stencil-placement';
 import { getModelPalette } from "../lib/model-palette";
 import { usePartMetrics, type PartMetrics } from "../composables/usePartMetrics";
 import { useCompletionFeedback } from "../composables/useCompletionFeedback";
 import { reviewStencilSizeForExport } from "../lib/stencil-export-review";
 import { reviewOutlineForExport } from "../lib/outline-export-review";
 import { defaultExportName, validExportName } from "../lib/export-name";
-import { modelExportPlan, exportModels, ModelExportError, type ModelExportPart, type ModelExportProgress } from "../lib/model-export";
-import { exportReadiness } from "../lib/export-readiness";
+import { modelExportPlan, captureModelExportParts, exportModels, ModelExportError, type ModelPartName, type ModelExportPart, type ModelExportProgress } from "../lib/model-export";
+import { exportReadiness, firstInvalidJigTray, jigReliefReady, placementExportStatus } from "../lib/export-readiness";
 import { createPreviewCameraMotion, createPreviewFramingMotion, matchesPreviewView, type PreviewView } from "../lib/preview-camera-motion";
 import SlidingIndicator from "./SlidingIndicator.vue";
 import LiquidSegmentTrack from "./LiquidSegmentTrack.vue";
@@ -35,7 +35,7 @@ import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
-type PartName = ModelExportPart['name'];
+type PartName = ModelPartName;
 type PreviewName = PartName | "assembly";
 const JIG_PARTS = ["insert", "base", "cover"] as const;
 
@@ -100,6 +100,9 @@ const PART_TO_RUST: Record<PartName, string> = {
 };
 
 const appMode = computed(() => store.config.appMode);
+const sharedStencil = computed(() => sharedStencilSheetActive(store.config));
+const placementPending = computed(() => sharedStencil.value
+  && (!activeBoardPlacement(store.config) || !!store.stencilPlacementDrafts[store.config.jigPrintSide]));
 
 // 数据就绪才渲染:治具模式需导入板框轮廓,钢网模式需导入焊盘;
 // 否则不生成默认 demo,预览区只显示引导卡片
@@ -216,6 +219,7 @@ const previewState = computed(() => {
   if (!hasData.value) return 'empty';
   if (store.engineLoading) return 'checking';
   if (!store.pythonDetected) return 'unavailable';
+  if (placementPending.value) return 'placement-pending';
   if (sceneError.value || errorMsg.value) return 'error';
   // The file is already imported during the debounce before the first mesh.
   return loading.value || !hasPreview.value ? 'rendering' : 'ready';
@@ -442,7 +446,7 @@ async function renderCurrent(force = false, parameterUpdate = false): Promise<bo
   }
 
   // 未导入数据:不渲染 demo,清掉旧模型让引导卡片显示
-  if (!hasData.value) {
+  if (!hasData.value || placementPending.value) {
     ++renderSeq; // 让在途的旧渲染结果作废
     disposeMesh();
     loading.value = false;
@@ -599,6 +603,7 @@ function applyAssembly(parameterUpdate: boolean) {
   }, { ...store.config, insertHeight: effectiveInsertHeight(store.config),
     jigPrintSide: store.config.componentReliefEnabled || placement ? effectiveJigPrintSide(store.config) : undefined,
     placement,
+    sharedPositions: sharedStencil.value ? store.config.stencilPlacements : undefined,
     screwPositions: store.screwPositions, environmentMap: pcbEnvironment?.texture, palette: modelPalette.value });
   const sameBoard = framedBoardOutline === store.config.pcbOutlinePoints;
   const smoothFraming = sameBoard && !!(currentMesh.value || currentAssembly.value);
@@ -1875,7 +1880,7 @@ const allParts = computed<PartName[]>(() =>
 
 async function preloadAllParts() {
   // 未导入数据不预热；导入后的有效几何变化会自动触发。
-  if (disposed || inspectionOpen.value || !store.pythonDetected || !hasData.value) return;
+  if (disposed || inspectionOpen.value || !store.pythonDetected || !hasData.value || placementPending.value) return;
   const hash = paramsHash();
   const generation = cacheGeneration;
   const params = buildScadParams();
@@ -1905,7 +1910,7 @@ const refreshState = computed(() => refreshing.value ? 'busy' : refreshCompleted
 const exportState = computed(() => exporting.value ? 'busy'
   : exportCompleted.value && !workSession.hasUnexportedChanges ? 'success' : 'idle');
 async function refreshAll() {
-  if (disposed || refreshing.value || inspectionOpen.value || !canUseModel.value) return;
+  if (disposed || refreshing.value || inspectionOpen.value || !canUseModel.value || placementPending.value) return;
   finishParameterSettle();
   resetRefresh();
   refreshing.value = true;
@@ -1956,7 +1961,7 @@ watch(showModelTools, visible => {
   showMetrics.value = false;
 });
 const printMetrics = usePartMetrics(
-  () => store.pythonDetected && hasData.value
+  () => store.pythonDetected && hasData.value && !placementPending.value
     ? { hash: paramsHash(), params: buildScadParams(), parts: [...allParts.value] }
     : null,
   hash => store.pythonDetected && hasData.value && paramsHash() === hash,
@@ -2183,13 +2188,26 @@ async function ensureOutlineReviewed() {
 }
 
 function currentExportPlan(fmt: 'stl' | 'step') {
-  return modelExportPlan(appMode.value, fmt, !!store.config.stencilPadsTop.length, !!store.config.stencilPadsBottom.length);
+  const config = store.config;
+  return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length,
+    sharedStencilSheetActive(config));
 }
 
-const exportPartLabelKeys: Record<PartName, string> = {
+const exportPartLabelKeys: Record<ModelExportPart['name'], string> = {
   base: 'preview.base', insert: 'preview.insert', cover: 'preview.cover',
+  insert_top: 'placement.exportTopTray', insert_bottom: 'placement.exportBottomTray',
   stencil_top: 'preview.stencilTop', stencil_bottom: 'preview.stencilBottom',
 };
+const placementExportWarning = {
+  incomplete: 'placement.incompleteExport', 'off-sheet': 'placement.offSheet', 'not-enough-grip': 'placement.notEnoughGrip',
+} as const;
+
+function checkPlacementForExport() {
+  const status = placementExportStatus(store);
+  if (status === 'ready') return true;
+  ElMessage.warning(t(placementExportWarning[status]));
+  return false;
+}
 
 async function chooseExportProjectName(fmt: 'stl' | 'step', parts: readonly ModelExportPart[]): Promise<string | null> {
   const message = h('div', [
@@ -2249,59 +2267,71 @@ const exportButtonLabel = computed(() => {
 // 导出 STL / STEP:先核对外形与钢网尺寸,再选目录并完整生成文件。
 async function exportAll(fmt: "stl" | "step") {
   if (disposed || exportDisabled.value) return;
-  const reliefReady = () => {
-    if (appMode.value === 'jig' && store.config.componentReliefEnabled && !hasRelief.value) {
-      ElMessage.warning(t('relief.regionsRequired'));
-      return false;
-    }
-    return true;
+  if (!checkPlacementForExport()) return;
+  if (!jigReliefReady(store.config)) {
+    ElMessage.warning(t('relief.regionsRequired'));
+    return;
+  }
+
+  const parts = currentExportPlan(fmt);
+  const snapshot = workSession.captureExport();
+  const boardRevision = store.outlineReviewRevision;
+  const sheetRevision = store.stencilSizeReviewRevision;
+  const stillCurrent = () => !disposed && canUseModel.value && boardRevision === store.outlineReviewRevision
+    && sheetRevision === store.stencilSizeReviewRevision && placementExportStatus(store) === 'ready'
+    && workSession.captureExport().every((value, index) => Object.is(value, snapshot[index]));
+  const verifyCurrent = () => {
+    if (stillCurrent()) return true;
+    if (!disposed && checkPlacementForExport()) ElMessage.warning(t('preview.exportScopeChanged'));
+    return false;
   };
-  if (!reliefReady()) return;
 
   activeExportFormat.value = fmt;
   resetExport();
   workSession.exporting = true;
   try {
-    if (!await ensureOutlineReviewed()) return;
-    if (!await ensureStencilSizeReviewed()) return;
+    if (!await ensureOutlineReviewed() || !verifyCurrent()) return;
+    if (!await ensureStencilSizeReviewed() || !verifyCurrent()) return;
     const parentDir = await open({
       directory: true,
       multiple: false,
       title: fmt === "stl" ? t("preview.exportStl") : t("preview.exportStep"),
     });
-    if (!parentDir || Array.isArray(parentDir)) return;
-    const board = store.config.pcbOutlinePoints;
-    const parts = currentExportPlan(fmt);
+    if (!parentDir || Array.isArray(parentDir) || !verifyCurrent()) return;
     const projectName = await chooseExportProjectName(fmt, parts);
-    if (!projectName || disposed) return;
-    if (!await ensureOutlineReviewed()) return;
-    if (!await ensureStencilSizeReviewed()) return;
+    if (!projectName || !verifyCurrent()) return;
 
-    if (disposed || !canUseModel.value) return;
-    if (!reliefReady()) return;
     const readiness = exportReadiness(store, hasData.value);
     if (readiness !== 'ready') {
       if (readiness === 'outline') ElMessage.warning(t('preview.reviewOutlineChanged'));
       else if (readiness === 'sheet') ElMessage.warning(t('preview.reviewStencilSizeChanged'));
+      else if (readiness in placementExportWarning) checkPlacementForExport();
       return;
     }
 
-    const latest = currentExportPlan(fmt);
-    if (store.config.pcbOutlinePoints !== board || latest.length !== parts.length || latest.some((p, i) => p.name !== parts[i].name)) {
-      ElMessage.warning(t('preview.exportScopeChanged'));
-      return;
+    const shared = sharedStencilSheetActive(store.config);
+    // Reuse preview bytes only when their part key matches this captured geometry.
+    // Each of the shared sheet's trays has its own orientation and relief, so
+    // make both through the engine rather than borrowing the visible tray mesh.
+    const exportParts = captureModelExportParts(store.config, parts, fmt === 'stl' && !shared
+      ? (part, params) => {
+        const cached = stlCache.value[part];
+        return cached?.paramsHash === partHash(part, params) ? cached.bytes : undefined;
+      } : undefined);
+    if (shared || (appMode.value === 'jig' && store.config.stencilPlacementEnabled)) {
+      const failed = await firstInvalidJigTray(exportParts,
+        params => invoke<{ valid: boolean; error?: string }>('validate_component_relief', { params }), stillCurrent);
+      if (!verifyCurrent()) return;
+      if (failed) {
+        ElMessage.error(`${t(exportPartLabelKeys[failed.part])} · ${failed.error || t('relief.regionsRequired')}`);
+        return;
+      }
     }
-    const params: ReturnType<typeof buildScadParams> = JSON.parse(JSON.stringify(buildScadParams()));
-    const exportSnapshot = workSession.captureExport();
-    const exportParts = parts.map(p => {
-      const cached = fmt === "stl" ? stlCache.value[p.name] : undefined;
-      return { ...p, ...(cached && cached.paramsHash === partHash(p.name, params) ? { bytes: cached.bytes } : {}) };
-    });
-    const exportDir = await exportModels({ invoke, parentDir, name: projectName, params,
-      parts: exportParts, active: () => !disposed,
+    const exportDir = await exportModels({ invoke, parentDir, name: projectName,
+      parts: exportParts, active: stillCurrent,
       onProgress: step => { exportProgress.value = step; } });
 
-    workSession.markExported(exportSnapshot);
+    workSession.markExported(snapshot);
     if (!disposed && containerEl.value) {
       // The files exist even if the user has already moved on to a newer edit.
       // Only the current snapshot earns the button's completed state.
@@ -2315,8 +2345,11 @@ async function exportAll(fmt: "stl" | "step") {
     }
   } catch (e) {
     if (e instanceof ModelExportError) {
-      if (e.cancelled && !e.cleanupError) return;
-      const labelKey = exportPartLabelKeys[e.failedPart as PartName];
+      if (e.cancelled && !e.cleanupError) {
+        verifyCurrent();
+        return;
+      }
+      const labelKey = e.failedPart && exportPartLabelKeys[e.failedPart];
       const part = labelKey ? t(labelKey) : e.failedPart;
       const msg = e.failedPart
         ? t('preview.exportPartFailed', { part, n: e.completed, total: e.total, msg: String(e.originalError) })
@@ -2400,7 +2433,7 @@ watch(partTabs, (tabs) => {
       </div>
       <div class="header-actions">
         <button v-if="!inspectionOpen" :class="{ 'is-complete': refreshCompleted }" class="action-btn"
-          @click="refreshAll" :disabled="refreshing || !canUseModel"
+          @click="refreshAll" :disabled="refreshing || !canUseModel || placementPending"
           :aria-busy="refreshing" :aria-label="t('preview.refresh')">
           <ActionStatusIcon :state="refreshState">
             <svg viewBox="0 0 16 16" width="14" height="14">
@@ -2537,7 +2570,7 @@ watch(partTabs, (tabs) => {
                 <path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5Z" /><circle cx="10" cy="10" r="2" /><path v-if="!showAssemblyPcb" d="m3 3 14 14" />
               </svg>
             </button>
-            <button role="switch" :aria-checked="showAssemblyStencil" class="assembly-layer-toggle" :class="{ 'is-on': showAssemblyStencil }" v-app-tooltip="t('preview.metalStencilHint')" @click="showAssemblyStencil = !showAssemblyStencil">
+            <button role="switch" :aria-checked="showAssemblyStencil" class="assembly-layer-toggle" :class="{ 'is-on': showAssemblyStencil }" v-app-tooltip="t(sharedStencil ? 'placement.sharedStencilHint' : 'preview.metalStencilHint')" @click="showAssemblyStencil = !showAssemblyStencil">
               <span class="assembly-layer-dot metal-dot" /><span>{{ t('preview.metalStencil') }}</span>
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
                 <path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5Z" /><circle cx="10" cy="10" r="2" /><path v-if="!showAssemblyStencil" d="m3 3 14 14" />
@@ -2605,6 +2638,9 @@ watch(partTabs, (tabs) => {
           <span class="empty-line1">{{ t(appMode === 'stencil' ? 'preview.emptyLine1Stencil' : 'preview.emptyLine1') }}</span>
           <span class="empty-line2" :class="{ 'import-error': props.importError }">{{ props.importError || t(appMode === 'stencil' ? 'preview.emptyLine2Stencil' : 'preview.emptyLine2') }}</span>
         </button>
+      </div>
+      <div v-else-if="previewState === 'placement-pending'" key="placement-pending" class="overlay warning" role="status">
+        <span>{{ t('placement.previewPending') }}</span>
       </div>
       <div v-else-if="previewState === 'panel'" key="panel" class="overlay" role="status">{{ t('gerber.panelDialogTitle') }}</div>
       <div v-else-if="previewState === 'parsing' || previewState === 'checking' || previewState === 'rendering'" key="loading" class="overlay" role="status">

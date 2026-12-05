@@ -44,7 +44,7 @@ function setup() {
   const create = new Function('previewPartParams', 'generationTasks', 'isGenerationCancelled', 'activePart', 'inspectionOpen', 'watch', 'window', `
     let disposed = false, renderSeq = 0, cacheGeneration = 0, renderTimer = null, preloadTimer = null, metricsTimer = null;
     let revision = 1;
-    const scene = { value: {} }, store = { pythonDetected: true, gerberImporting: false }, hasData = { value: true };
+    const scene = { value: {} }, store = { pythonDetected: true, gerberImporting: false }, hasData = { value: true }, placementPending = { value: false };
     const loading = { value: false }, errorMsg = { value: null }, inspectionLoaded = { value: false };
     const pendingParts = new Map(), stlCache = { value: {} }, currentMesh = { value: null }, currentAssembly = { value: null };
     const printMetrics = { invalidate() {} }, PART_TO_RUST = { insert: 'insert', base: 'base', cover: 'top_cover' };

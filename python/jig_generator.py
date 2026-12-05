@@ -214,7 +214,8 @@ def slot_half_extents(p, slot_poly):
     """
     minx, miny, maxx, maxy = slot_poly.bounds
     if p.get("pcb_placed", False):
-        return max(-minx, maxx), max(-miny, maxy), 0.0, 0.0
+        peer_hx, peer_hy = p.get("_peer_slot_half_xy", (0.0, 0.0))
+        return max(-minx, maxx, peer_hx), max(-miny, maxy, peer_hy), 0.0, 0.0
     return (maxx - minx) / 2, (maxy - miny) / 2, (minx + maxx) / 2, (miny + maxy) / 2
 
 
@@ -235,9 +236,21 @@ def plater_radius(p, slot_poly, frame_poly=None):
     lip = float(p.get("stencil_lip", 0.0) or 0.0)
     margin_min = float(p.get("platter_margin", 0.0) or 0.0)
     shx, shy = stencil_half_xy(p)
+    radius = p.get("platter_corner_radius", 4.5)
+    # Explicit zero means square corners; retain the legacy fallback for empty values.
+    if not (isinstance(radius, (int, float)) and not isinstance(radius, bool) and radius == 0):
+        radius = radius or 4.5
+    radius = float(radius)
+    if "_peer_slot_half_xy" in p:
+        rim, compact = _shared_slot_profile(p, radius, min(shx - slot_hx, shy - slot_hy))
+        p["_compact_stencil_frame"] = compact
+        if compact:
+            radius = 0.0
+    else:
+        rim = 0.0
     if shx > 0 and shy > 0:
-        platter_hx = max(shx - lip, slot_hx)
-        platter_hy = max(shy - lip, slot_hy)
+        platter_hx = max(shx - lip, slot_hx + rim)
+        platter_hy = max(shy - lip, slot_hy + rim)
     else:
         # 无用户钢网尺寸(钢网模式 / 旧数据)→ platter_margin 兜底外扩
         platter_hx = slot_hx + margin_min
@@ -246,22 +259,15 @@ def plater_radius(p, slot_poly, frame_poly=None):
     margin_y = max(0.0, platter_hy - slot_hy)
     # 兼容字段:有效唇宽 / 有效台阶宽写回(项目文件回显);
     # 唇宽取两轴更紧的一侧,保证任何一轴都不出现负唇
-    if shx > 0 and shy > 0:
-        p["stencil_lip"] = max(0.0, min(shx - platter_hx, shy - platter_hy))
-    else:
-        p["stencil_lip"] = lip
+    if not p.get("pcb_placed", False):
+        if shx > 0 and shy > 0:
+            p["stencil_lip"] = max(0.0, min(shx - platter_hx, shy - platter_hy))
+        else:
+            p["stencil_lip"] = lip
     p["platter_margin"] = min(margin_x, margin_y)
     # 4 角定位柱用:沿对角线取两轴较大半宽(保守,不与凸台角部相撞)
     p["platter_half_for_post"] = max(platter_hx, platter_hy)
-    requested_radius = p.get("platter_corner_radius", 4.5)
-    # Explicit zero means square corners; retain the legacy fallback for empty values.
-    if not (isinstance(requested_radius, (int, float))
-            and not isinstance(requested_radius, bool) and requested_radius == 0):
-        requested_radius = requested_radius or 4.5
-    r = min(
-        float(requested_radius),
-        min(platter_hx, platter_hy) - 0.5,
-    )
+    r = min(radius, min(platter_hx, platter_hy) - 0.5)
     return margin_x, margin_y, max(0.0, r)
 
 
@@ -272,6 +278,55 @@ def rounded_rect_poly(minx, miny, maxx, maxy, r):
             r, join_style=1, resolution=RES
         ).simplify(0.02)
     return shapely_box(minx, miny, maxx, maxy)
+
+
+def _pcb_slot_poly(p):
+    """The manufacturing slot: repaired board outline plus assembly clearance."""
+    outline = p.get("pcb_outline_points", [])
+    is_shaped = len(outline) >= 3
+    if is_shaped:
+        base_poly = ShapelyPolygon(outline)
+        if not base_poly.is_valid:
+            base_poly = base_poly.buffer(0)
+    else:
+        w, h = p["pcb_size_x"] / 2, p["pcb_size_y"] / 2
+        base_poly = shapely_box(-w, -h, w, h)
+
+    slot_poly = base_poly.buffer(p["pcb_pocket_clearance"], join_style=1, resolution=RES).simplify(0.02)
+    if slot_poly.is_empty:
+        raise ValueError("PCB 槽多边形为空")
+    return slot_poly, is_shaped
+
+
+BASE_WINDOW_BEVEL = 1.0  # Expansion at the top (stencil contact) face of B.
+COVER_LOFT_PAD = 0.2
+COVER_BEVEL_OFFSET = 0.4
+MIN_STENCIL_GRIP = 1.0
+STENCIL_GRIP_EPSILON = 1e-6
+
+
+def _normal_stencil_contact_allowance(p):
+    cover_h = float(p["top_cover_height"])
+    base_h = float(p["base_height"])
+    cover_opening = COVER_LOFT_PAD + (cover_h - COVER_BEVEL_OFFSET) * COVER_LOFT_PAD / (cover_h + 2 * COVER_LOFT_PAD)
+    # The base bevel falls back to a straight wall when the base is too thin.
+    base_opening = BASE_WINDOW_BEVEL if base_h > BASE_WINDOW_BEVEL else 0.0
+    return max(cover_opening, base_opening)
+
+
+def _has_stencil_grip(grip):
+    return math.isfinite(grip) and grip >= MIN_STENCIL_GRIP - STENCIL_GRIP_EPSILON
+
+
+def _validate_placed_stencil_grip(p, win_hx, win_hy):
+    """Both frames must overlap the sheet at their actual mating faces."""
+    shx, shy = stencil_half_xy(p)
+    if not all(math.isfinite(v) and v > 0 for v in (shx, shy)):
+        raise ValueError("请填写钢网实际长宽后再设置 PCB 位置")
+    opening = 0.0 if p.get("_compact_stencil_frame") else _normal_stencil_contact_allowance(p)
+    grip = min(shx - win_hx, shy - win_hy) - opening
+    if not _has_stencil_grip(grip):
+        raise ValueError(f"A/B 框压紧钢网的边宽不足 {MIN_STENCIL_GRIP:g} mm，请调整 PCB 位置、钢网尺寸或夹取唇宽")
 
 
 def get_polys(p):
@@ -289,22 +344,7 @@ def get_polys(p):
     钢网坐在凸台顶面四周的外扩台阶上(被凸台托住),A/B 框与凸台同号,
     不需要 frame ⊂ window 的硬约束。
     """
-    clearance = p["pcb_pocket_clearance"]
-    outline_pts = p.get("pcb_outline_points", [])
-    is_shaped = len(outline_pts) >= 3
-
-    if is_shaped:
-        base_poly = ShapelyPolygon(outline_pts)
-        if not base_poly.is_valid:
-            base_poly = base_poly.buffer(0)
-    else:
-        w, h = p["pcb_size_x"] / 2, p["pcb_size_y"] / 2
-        base_poly = shapely_box(-w, -h, w, h)
-
-    # PCB 槽 = 板框 + clearance(槽跟随板框形状)
-    slot_poly = base_poly.buffer(clearance, join_style=1, resolution=RES).simplify(0.02)
-    if slot_poly.is_empty:
-        raise ValueError("PCB 槽多边形为空")
+    slot_poly, is_shaped = _pcb_slot_poly(p)
 
     # 钢网外框:build_stencil 与 get_polys 共用同一多边形(compute_frame_poly),
     # 凸台 margin 由 frame 反向钳制 —— 修改 frame_width/frame_shape 后,凸台
@@ -331,6 +371,8 @@ def get_polys(p):
     window_gap = float(p.get("window_gap", 0.5))
     win_hx = half_x + window_gap
     win_hy = half_y + window_gap
+    if p.get("pcb_placed", False):
+        _validate_placed_stencil_grip(p, win_hx, win_hy)
     window_poly = rounded_rect_poly(
         cx - win_hx, cy - win_hy, cx + win_hx, cy + win_hy,
         min(r, window_gap + 0.5),
@@ -341,6 +383,7 @@ def get_polys(p):
     p["slot_half_max"] = max(slot_hx, slot_hy)
     # 给 corner_screw_positions 提供凸台半宽(沿对角线,取两轴较大值)
     p["platter_half_for_post"] = max(half_x, half_y)
+    p["_platter_radius"] = r
 
     return slot_poly, platter_poly, window_poly, is_shaped
 
@@ -465,6 +508,35 @@ def chamfer_edges_at(part, z_level, length, max_radius):
 
 
 INSERT_PLATTER_TOP_CHAMFER = 0.75
+SHARED_SLOT_WALL = 0.4
+
+
+def _shared_slot_rim(p, radius):
+    """Clearance beyond the combined slot bounds for a continuous top lip.
+
+    After the top bevel, the remaining corner radius still retreats from a
+    square bounding-box corner. The diagonal allowance is conservative for
+    both trays and matches the simplified polygon's straight edges and arcs.
+    """
+    # Use the same bevel allowance for both printing sides: their relief can
+    # extend tray height differently, but their outer window must stay equal.
+    bevel = INSERT_PLATTER_TOP_CHAMFER if p.get("base_height", 4.0) > INSERT_PLATTER_TOP_CHAMFER else 0.0
+    corner = max(0.0, radius - bevel) * (1.0 - 1.0 / math.sqrt(2.0))
+    return SHARED_SLOT_WALL + bevel + corner
+
+
+def _shared_slot_profile(p, radius, edge_space):
+    """Use a square, straight interface only if the normal profile will not fit.
+
+    Test the profile at its actual maximum grip, independent of the user's lip
+    setting. The final layout still checks the requested lip and gap; neither
+    manufacturing clearance is reduced to make an invalid placement pass.
+    """
+    rim = _shared_slot_rim(p, radius)
+    gap = float(p.get("window_gap", 0.5))
+    compact = (not _has_stencil_grip(edge_space - rim - gap - _normal_stencil_contact_allowance(p))
+               and _has_stencil_grip(edge_space - SHARED_SLOT_WALL - gap))
+    return (SHARED_SLOT_WALL if compact else rim), compact
 
 
 def chamfer_platter_top(part, total_h, length=INSERT_PLATTER_TOP_CHAMFER):
@@ -607,14 +679,14 @@ def _jig_component_params(p):
     return result
 
 
-def _board_placement(p):
+def _board_placement(p, key="pcb_placement"):
     """Validated board placement on the stencil, or None for a centred board.
 
     pcb_placement = {"x", "y", "quarter"}: the printing-view board is turned by
     quarter × 90° counter-clockwise, then moved by (x, y) mm from the stencil
     centre. It comes from a photo of the stencil or from manual entry.
     """
-    placement = p.get("pcb_placement")
+    placement = p.get(key)
     if placement is None:
         return None
     if not isinstance(placement, dict):
@@ -636,6 +708,10 @@ def _place_xy(x, y, placement):
     return [x + dx, y + dy]
 
 
+def _placed_board_ring(ring, side, placement):
+    return [_place_xy(x, -y if side == "bottom" else y, placement) for x, y in ring]
+
+
 def _jig_placed_params(p):
     """Jig inputs in jig coordinates: printing-view board moved to its stencil position.
 
@@ -646,23 +722,28 @@ def _jig_placed_params(p):
     """
     result = _jig_component_params(p)
     placement = _board_placement(p)
+    peer = _board_placement(p, "pcb_placement_peer")
     if placement is None:
+        if peer is not None:
+            raise ValueError("共用钢网时必须设置当前刷锡面的 PCB 位置")
         return result
     result = dict(result)
     side = p.get("jig_print_side", "top")
     if side not in ("top", "bottom"):
         raise ValueError("刷锡面必须为 top 或 bottom")
-    outline = [list(point) for point in result.get("pcb_outline_points", [])]
-    holes = [[list(point) for point in ring] for ring in result.get("pcb_outline_holes", [])]
+    outline = p.get("pcb_outline_points", [])
     if len(outline) < 3:
-        w, h = float(result["pcb_size_x"]) / 2, float(result["pcb_size_y"]) / 2
+        w, h = float(p["pcb_size_x"]) / 2, float(p["pcb_size_y"]) / 2
         outline = [[-w, -h], [w, -h], [w, h], [-w, h]]
-    elif side == "bottom" and not result.get("component_relief_enabled", False):
-        # Relief-enabled params were already flipped by _jig_component_params.
-        outline = [[x, -y] for x, y in outline]
-        holes = [[[x, -y] for x, y in ring] for ring in holes]
-    result["pcb_outline_points"] = [_place_xy(x, y, placement) for x, y in outline]
-    result["pcb_outline_holes"] = [[_place_xy(x, y, placement) for x, y in ring] for ring in holes]
+    result["pcb_outline_points"] = _placed_board_ring(outline, side, placement)
+    result["pcb_outline_holes"] = [_placed_board_ring(ring, side, placement)
+                                    for ring in p.get("pcb_outline_holes", [])]
+    if peer is not None:
+        peer_side = "bottom" if side == "top" else "top"
+        peer_outline = _placed_board_ring(outline, peer_side, peer)
+        peer_slot, _ = _pcb_slot_poly(dict(p, pcb_outline_points=peer_outline))
+        minx, miny, maxx, maxy = peer_slot.bounds
+        result["_peer_slot_half_xy"] = (max(-minx, maxx), max(-miny, maxy))
     regions = []
     for region in result.get("component_relief_regions", []):
         region = dict(region)
@@ -852,7 +933,8 @@ def _insert_support_footprint(p, platter_poly):
         return None
     # An over-height chamfer cannot be applied by chamfer_platter_top(); its
     # existing fallback preserves the straight-sided prism in that case.
-    bevel = INSERT_PLATTER_TOP_CHAMFER if platter_h > INSERT_PLATTER_TOP_CHAMFER else 0.0
+    bevel = (INSERT_PLATTER_TOP_CHAMFER
+             if platter_h > INSERT_PLATTER_TOP_CHAMFER and not p.get("_compact_stencil_frame") else 0.0)
     inset = max(0.0, bevel - pcb_t)
     return platter_poly.buffer(-inset, join_style=2) if inset > 0 else platter_poly
 
@@ -971,7 +1053,7 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
     # support. Count only the platter material reaching the actual PCB datum.
     support_params = dict(p)
     slot_poly, platter_poly, _, _ = get_polys(support_params)
-    support_footprint = _insert_support_footprint(p, platter_poly)
+    support_footprint = _insert_support_footprint(support_params, platter_poly)
     if support_footprint is not None:
         support = support.intersection(support_footprint)
     if support.area < max(1e-4, board.area * 1e-5):
@@ -1305,7 +1387,8 @@ def build_insert(p):
     # 2. 凸台(z: plate_h..total_h):先在原位倒顶角再落位
     #    (落位后过滤 z=platter_h 会命中底缘,倒错方向)
     platter = poly_solid(platter_poly.exterior.coords, platter_h)
-    platter = chamfer_platter_top(platter, platter_h, INSERT_PLATTER_TOP_CHAMFER)
+    if not p.get("_compact_stencil_frame"):
+        platter = chamfer_platter_top(platter, platter_h, INSERT_PLATTER_TOP_CHAMFER)
     platter = platter.moved(bd.Location((0, 0, plate_h)))
     part = plate + platter
 
@@ -1391,7 +1474,7 @@ def build_cover(p):
     peri_d, _nut_across, _nut_h = peri_screw_params(p)
     spacing = p["screw_spacing"]
 
-    slot_poly, _platter, window_poly, _shaped = get_polys(p)
+    _slot, _platter, window_poly, _shaped = get_polys(p)
 
     # 1. 平板 + 45° 倒角印刷窗口(锥形切割体,替代"直挖+chamfer"):
     #    - 下开口 = window_poly(与 base 同口,叠合孔口重合)
@@ -1400,18 +1483,24 @@ def build_cover(p):
     #      而不是 OCC 倒角那种外偏放大的 R+bevel
     #    - 直边壁 45°(bevel = cover_h-0.4 近全高),压紧面仍全程有效
     cover = rounded_square_solid(jig, cover_h, r_out)
-    bevel = cover_h - 0.4
-    _mx, _my, pl_r = plater_radius(p, slot_poly)
-    win_r = (pl_r + 0.4) if pl_r > 0.05 else 0.4
-    minx, miny, maxx, maxy = window_poly.bounds
-    pad = 0.2  # 锥体两端各伸出 pad,避免与盖板上下表面共面布尔
-    bot = rounded_rect_poly(minx - pad, miny - pad, maxx + pad, maxy + pad, win_r)
-    top = rounded_rect_poly(
-        minx - pad - bevel, miny - pad - bevel,
-        maxx + pad + bevel, maxy + pad + bevel, win_r,
-    )
-    cone = loft_cone(bot.exterior.coords, top.exterior.coords, -pad, cover_h + pad)
-    cover = cover - cone
+    pad = COVER_LOFT_PAD  # 锥体两端各伸出 pad,避免与盖板上下表面共面布尔
+    if p.get("_compact_stencil_frame"):
+        # Keep the actual stencil contact face full width. A straight prism
+        # keeps this narrow profile independent of loft and chamfer tolerances.
+        opening = poly_solid(window_poly.exterior.coords, cover_h + 2 * pad)
+        cover = cover - opening.moved(bd.Location((0, 0, -pad)))
+    else:
+        bevel = cover_h - COVER_BEVEL_OFFSET
+        pl_r = p["_platter_radius"]
+        win_r = (pl_r + 0.4) if pl_r > 0.05 else 0.4
+        minx, miny, maxx, maxy = window_poly.bounds
+        bot = rounded_rect_poly(minx - pad, miny - pad, maxx + pad, maxy + pad, win_r)
+        top = rounded_rect_poly(
+            minx - pad - bevel, miny - pad - bevel,
+            maxx + pad + bevel, maxy + pad + bevel, win_r,
+        )
+        cone = loft_cone(bot.exterior.coords, top.exterior.coords, -pad, cover_h + pad)
+        cover = cover - cone
 
     # 3. 4 角定位柱过孔(与 insert 定位柱同心):默认 Ø9.45 全厚贯穿,
     #    柱穿过对应孔为装配组件定位(免螺丝)
@@ -1457,8 +1546,9 @@ def build_base(p):
 
     # 2. 窗口顶缘拔模倒角(底面开口更大 1mm/边,翻转 insert 时凸台易入)
     #    在钻孔之前,避免孔缘参与倒角
-    win_half = max(window_poly.bounds[2], window_poly.bounds[3]) + 1.0
-    base = chamfer_edges_at(base, base_h, 1.0, win_half)
+    if not p.get("_compact_stencil_frame"):
+        win_half = max(window_poly.bounds[2], window_poly.bounds[3]) + BASE_WINDOW_BEVEL
+        base = chamfer_edges_at(base, base_h, BASE_WINDOW_BEVEL, win_half)
 
     # 3. 周圈通孔(贯穿,与 cover/insert 过孔同心)
     for (x, y) in compute_perimeter_screw_positions(jig, window_poly, spacing):

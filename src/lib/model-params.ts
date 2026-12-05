@@ -1,7 +1,7 @@
 import type { AppConfig } from "../stores/config";
 import type { PadPolygon } from "./gerber/pads";
 import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, reliefRegionDepth } from './component-relief';
-import { activeBoardPlacement, enginePlacement } from './stencil-placement';
+import { activeBoardPlacement, enginePlacement, peerBoardPlacement, placementPreviewKey } from './stencil-placement';
 
 // Image polarity applies to the whole pad; part polarity and holes apply inside it.
 export const enginePads = (pads: PadPolygon[]) => pads.map(({ type, polarity, parts, padRole, padRoleSource, apertureOverride, apertureScale }) => ({
@@ -37,7 +37,7 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
       c.appMode === 'jig' && c.ejectSlotWidth > 0 ? c.ejectHoleDiameter : 0,
       c.cornerScrewD, c.postClearance, c.periScrewD, c.outerCornerRadius, c.stencilLip, c.windowGap],
     notch: [c.pryNotchSides, c.pryNotchScale],
-    placement: c.appMode === 'jig' ? [effectiveJigPrintSide(c), enginePlacement(activeBoardPlacement(c))] : null,
+    placement: placementPreviewKey(c),
     relief: c.appMode === 'jig' && c.componentReliefEnabled
       ? [c.jigPrintSide, activeReliefRegions(c).map(region => reliefGeometry(region, c.componentReliefDepth))] : null,
     stencil: [c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius, c.stencilFrameShape, c.pocketClearance,
@@ -48,6 +48,7 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
   keys?.top ?? JSON.stringify(enginePads(c.stencilPadsTop)), keys?.bottom ?? JSON.stringify(enginePads(c.stencilPadsBottom)));
 }
 export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop), bottom = enginePads(c.stencilPadsBottom)) {
+  const placement = c.appMode === 'jig' ? activeBoardPlacement(c) : null;
   return {
     pcb_size_x: c.pcbSizeX,
     pcb_size_y: c.pcbSizeY,
@@ -70,7 +71,8 @@ export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop)
     component_relief_depth: c.componentReliefDepth,
     component_relief_regions: activeReliefRegions(c),
     jig_print_side: effectiveJigPrintSide(c),
-    pcb_placement: c.appMode === 'jig' ? enginePlacement(activeBoardPlacement(c)) : null,
+    pcb_placement: enginePlacement(placement),
+    pcb_placement_peer: placement ? enginePlacement(peerBoardPlacement(c)) : null,
     platter_height: c.platterHeight,
     stencil_lip: c.stencilLip,
     window_gap: c.windowGap,
@@ -126,10 +128,21 @@ export function scadPartHash(params: ReturnType<typeof buildScadParams>, part: s
     ? ["screw_spacing", "screw_spec", "peri_screw_d", "use_hex_nut", "nut_across_flats", "nut_height", "nut_pocket_clearance", "platter_height"]
     : ["insert_height", "platter_height", "pcb_thickness", "eject_slot_width", "eject_hole_diameter", "pry_notch_sides", "pry_notch_scale",
       ...(part === "cover" ? ["base_height", "use_hex_nut", "nut_across_flats", "nut_height", "nut_pocket_clearance"] : ["top_cover_height"])]);
+  if (params.pcb_placement && !stencil && part !== 'insert') {
+    // Both heights determine whether the window needs a different contact profile.
+    unusedJigInputs.delete('base_height');
+    unusedJigInputs.delete('top_cover_height');
+  }
   const { pcb_outline_points, pcb_outline_holes, stencil_pads_top, stencil_pads_bottom, ...scalars } = params;
+  // A shared frame gets the same pair of poses when either face is selected.
+  // Canonicalize by face for its cache key; tray pockets still depend on the active one.
+  const sharedFrame = !stencil && part !== 'insert' && scalars.pcb_placement && scalars.pcb_placement_peer;
+  const frameScalars = sharedFrame && scalars.jig_print_side === 'bottom'
+    ? { ...scalars, jig_print_side: 'top', pcb_placement: scalars.pcb_placement_peer, pcb_placement_peer: scalars.pcb_placement }
+    : scalars;
   const geometryParams = part === 'insert' ? { ...scalars,
     eject_hole_diameter: params.eject_slot_width > 0 ? params.eject_hole_diameter : 0,
-    component_relief_regions: params.component_relief_regions.map(region => reliefGeometry(region, params.component_relief_depth)) } : scalars;
+    component_relief_regions: params.component_relief_regions.map(region => reliefGeometry(region, params.component_relief_depth)) } : frameScalars;
   return withGeometry(Object.fromEntries(Object.entries(geometryParams).filter(([key]) => {
     // The default is not model geometry; legacy fallback is resolved above.
     if (key === 'component_relief_depth') return false;

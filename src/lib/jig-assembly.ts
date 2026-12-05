@@ -4,7 +4,7 @@ import { createStencilTexture } from "./gerber-pad-texture";
 import { buildPcbPreview, recolorPcbPreview } from "./pcb-preview";
 import { getModelPalette, type ModelPalette } from "./model-palette";
 import { orientBoardPads, type JigPrintSide } from './component-relief';
-import { placeBoardPads, type BoardPlacement } from './stencil-placement';
+import { placeBoardPads, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from './stencil-placement';
 
 type Ring = readonly (readonly [number, number])[];
 // Visual sheet thickness only; this is not the independent printed-stencil setting.
@@ -31,6 +31,8 @@ export interface AssemblyOptions {
   jigPrintSide?: JigPrintSide;
   /** Board position on the stencil; the sheet and jig stay centred. */
   placement?: BoardPlacement | null;
+  /** Poses for both aperture groups on the same physical stencil. */
+  sharedPositions?: StencilPlacementPlans;
 }
 
 type MaterialAppearance = Pick<THREE.Material, "opacity" | "alphaTest" | "transparent" | "depthWrite">;
@@ -284,9 +286,18 @@ export function buildJigAssembly(
       ? options.stencilPadsBottom ?? []
       : options.jigPrintSide === 'top' ? options.stencilPadsTop ?? []
         : options.stencilPadsTop?.length ? options.stencilPadsTop : options.stencilPadsBottom ?? [];
-    const pads = options.placement
-      ? placeBoardPads(selectedPads, options.jigPrintSide ?? 'top', options.placement)
-      : orientBoardPads(selectedPads, options.jigPrintSide ?? 'top');
+    const pads = options.sharedPositions
+      ? STENCIL_SIDES.flatMap(side => {
+        const pose = options.sharedPositions?.[side];
+        if (!pose) return [];
+        const source = side === 'top' ? options.stencilPadsTop : options.stencilPadsBottom;
+        const placed = placeBoardPads(source ?? [], side, pose);
+        // Each pose is in its own printing view. Put both aperture groups on
+        // the physical sheet face that is currently up before drawing the mask.
+        return orientBoardPads(placed, !!pose.stencilFlipped === !!options.placement?.stencilFlipped ? 'top' : 'bottom');
+      }) : options.placement
+        ? placeBoardPads(selectedPads, options.jigPrintSide ?? 'top', options.placement)
+        : orientBoardPads(selectedPads, options.jigPrintSide ?? 'top');
     const geometry = new THREE.PlaneGeometry(width, height);
     geometry.rotateX(-Math.PI / 2);
     const stencil = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
