@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useI18n } from "vue-i18n";
 import { useConfigStore } from "../stores/config";
+import { useStencilPhotoStore } from '../stores/stencil-photo';
 import { useUiStore } from "../stores/ui";
 import { observePreviewResize } from "../lib/preview-resize";
 import { previewPartParams } from '../lib/model-params';
@@ -13,9 +14,11 @@ import { useWorkSessionStore } from "../stores/work-session";
 import { GenerationTasks, isGenerationCancelled } from "../lib/generation-tasks";
 import { cacheStlPart, clearStlCache, type StlCacheEntry } from "../lib/stl-cache";
 import { animateJigVisibility, buildJigAssembly, disposeJigAssembly, inheritJigVisibility, recolorJigAssembly,
-  setJigExplosion, setJigPartsOpacity, setJigReliefInspection, setJigVisibility, stepJigVisibility } from "../lib/jig-assembly";
-import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide } from '../lib/component-relief';
-import { activeBoardPlacement, sharedStencilSheetActive } from '../lib/stencil-placement';
+  setJigExplosion, setJigPartsOpacity, setJigReliefInspection, setJigVisibility, setSharedJigPrintingSide, stepJigVisibility } from "../lib/jig-assembly";
+import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, type JigPrintSide } from '../lib/component-relief';
+import { activeBoardPlacement, isValidPlacement, sharedStencilSheetActive, STENCIL_SIDES } from '../lib/stencil-placement';
+import { createSharedSlotPicker, layoutSlotBadge, slotBadgeSide, SLOT_BADGE_INSET, SLOT_GUIDES } from '../lib/jig-slot-guides';
+import { trackSlotPress, type SlotPointerPoint } from '../lib/preview-slot-pointer';
 import { getModelPalette } from "../lib/model-palette";
 import { usePartMetrics, type PartMetrics } from "../composables/usePartMetrics";
 import { useCompletionFeedback } from "../composables/useCompletionFeedback";
@@ -42,9 +45,10 @@ const JIG_PARTS = ["insert", "base", "cover"] as const;
 const StencilInspection = defineAsyncComponent(() => import("./StencilInspection.vue"));
 
 const store = useConfigStore();
+const photoStore = useStencilPhotoStore();
 const workSession = useWorkSessionStore();
 const props = defineProps<{ choosingPanel?: boolean; importError?: string | null }>();
-const emit = defineEmits<{ reviewStencilSize: []; reviewBoardOutline: []; pickGerber: []; dropGerber: [file: File] }>();
+const emit = defineEmits<{ reviewStencilSize: []; reviewBoardOutline: []; reviewStencilPlacement: []; pickGerber: []; dropGerber: [file: File] }>();
 const ui = useUiStore();
 const modelPalette = computed(() => getModelPalette(ui.skin));
 const colorHex = (color: number) => `#${color.toString(16).padStart(6, "0")}`;
@@ -101,8 +105,26 @@ const PART_TO_RUST: Record<PartName, string> = {
 
 const appMode = computed(() => store.config.appMode);
 const sharedStencil = computed(() => sharedStencilSheetActive(store.config));
-const placementPending = computed(() => sharedStencil.value
-  && (!activeBoardPlacement(store.config) || !!store.stencilPlacementDrafts[store.config.jigPrintSide]));
+const photoSizeMismatch = computed(() => !!photoStore.reference && !photoStore.matchesSheet);
+const placementStatus = computed(() => placementExportStatus(store, photoSizeMismatch.value));
+const placementPending = computed(() => sharedStencil.value ? placementStatus.value !== 'ready'
+  : placementStatus.value === 'photo-size-changed');
+const placementWarnings = {
+  incomplete: 'placement.incompleteExport', 'off-sheet': 'placement.offSheet', 'not-enough-grip': 'placement.notEnoughGrip',
+  'orientation-mismatch': 'placement.orientationMismatch', 'pockets-overlap': 'placement.pocketsOverlap',
+  'photo-size-changed': 'placement.photoSizeChanged',
+} as const;
+const placementPreviewHint = computed(() => {
+  const status = placementStatus.value;
+  return status === 'ready' || status === 'incomplete' ? 'placement.previewPending' : placementWarnings[status];
+});
+const placementSetupTitle = computed(() => placementStatus.value === 'photo-size-changed' ? 'placement.setupPhotoReviewTitle'
+  : placementStatus.value !== 'incomplete' ? 'placement.setupReviewTitle' : 'placement.setupTitle');
+const placementSetupSlots = computed(() => (sharedStencil.value ? STENCIL_SIDES : [store.config.jigPrintSide]).map(side => ({
+  side,
+  label: side === 'top' ? 'placement.frontSlot' : 'placement.backSlot',
+  confirmed: isValidPlacement(store.config.stencilPlacements[side]) && !store.stencilPlacementDrafts[side],
+})));
 
 // 数据就绪才渲染:治具模式需导入板框轮廓,钢网模式需导入焊盘;
 // 否则不生成默认 demo,预览区只显示引导卡片
@@ -176,12 +198,31 @@ let currentMeshPart: PartName | null = null;
 const displayedPartHashes = new Map<PartName, string>();
 let framedBoardOutline: typeof store.config.pcbOutlinePoints | null = null;
 const currentAssembly = shallowRef<THREE.Group | null>(null);
+const slotLabel = shallowRef<{ side: JigPrintSide; x: number; y: number } | null>(null);
+const slotLabelLayer = ref<HTMLElement | null>(null);
+const slotBadge = ref<HTMLElement | null>(null);
+const badgeBounds = { left: 0, top: 0, right: 0, bottom: 0 };
+const badgeSize = { width: 0, height: 0 };
+let badgePosition = { left: NaN, top: NaN };
+const hoveredSlot = ref<JigPrintSide | null>(null);
+const selectedSlot = ref<JigPrintSide | null>(null);
+const slotPoint = new THREE.Vector3();
+const slotNdc = new THREE.Vector2();
+const slotRaycaster = new THREE.Raycaster();
+const pickSharedSlot = createSharedSlotPicker();
+const slotPress = trackSlotPress();
+let slotPointer: SlotPointerPoint | null = null;
+let slotHoverFrame: number | null = null;
+const confirmedAssemblyPositions = computed(() => sharedStencil.value && !placementPending.value
+  ? store.config.stencilPlacements : undefined);
 const explosionPercent = ref(0);
 const showAssemblyPcb = ref(true);
 const showAssemblyStencil = ref(true);
 const inspectRelief = ref(false);
 let assemblyFading = false;
-const hasRelief = computed(() => activeReliefRegions(store.config).length > 0);
+const hasRelief = computed(() => sharedStencil.value
+  ? store.config.componentReliefEnabled && STENCIL_SIDES.some(side => store.config.componentReliefRegions[side].length > 0)
+  : activeReliefRegions(store.config).length > 0);
 watch(hasRelief, visible => { if (!visible) inspectRelief.value = false; });
 watch(inspectRelief, enabled => {
   if (currentAssembly.value) setJigReliefInspection(currentAssembly.value, enabled);
@@ -224,6 +265,10 @@ const previewState = computed(() => {
   // The file is already imported during the debounce before the first mesh.
   return loading.value || !hasPreview.value ? 'rendering' : 'ready';
 });
+const showSharedSlots = computed(() => activePart.value === 'assembly' && !!currentAssembly.value && sharedStencil.value
+  && previewState.value === 'ready' && !inspectionOpen.value && !inspectionVisible.value);
+watch(showSharedSlots, enabled => { if (!enabled) clearSlotInteraction(); }, { flush: 'sync' });
+
 function dropGerber(event: DragEvent) {
   const file = event.dataTransfer?.files[0];
   if (file && previewState.value === 'empty') emit('dropGerber', file);
@@ -396,6 +441,7 @@ function animate(now: number) {
     renderer.value.render(scene.value, camera.value);
     // 相机或场景变化后重投影测量标签,保证文字始终贴住测量线
     if (measureTags.value.length) updateMeasureTags();
+    if (showSharedSlots.value) updateSlotLabel();
   }
   // controls.update() can invalidate this frame; schedule only once, after drawing.
   animationId.value = moved || needsRender || explosionReset || cameraMotion || assemblyFading || parameterSettle
@@ -488,7 +534,7 @@ async function renderCurrent(force = false, parameterUpdate = false): Promise<bo
     // in-flight preload rather than generating the same part a second time.
     for (const part of parts) {
       await ensurePart(part, generation, params, force);
-      if (!canCacheResult(hash, generation) || seq !== renderSeq || activePart.value !== partName) return false;
+      if (placementPending.value || !canCacheResult(hash, generation) || seq !== renderSeq || activePart.value !== partName) return false;
     }
     if (partName === "assembly") {
       applyAssembly(parameterUpdate);
@@ -587,6 +633,131 @@ function framePreviewObject(object: THREE.Object3D, resetView = false, smooth = 
   framedBoardOutline = store.config.pcbOutlinePoints;
 }
 
+function pickSlotAt([x, y]: SlotPointerPoint): JigPrintSide | null {
+  const cam = camera.value, canvas = canvasEl.value;
+  const assembly = currentAssembly.value;
+  if (!showSharedSlots.value || !cam || !canvas || !assembly) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height || x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return null;
+  const guides = assembly.getObjectByName(SLOT_GUIDES);
+  if (!guides) return null;
+  slotNdc.set((x - rect.left) / rect.width * 2 - 1, 1 - (y - rect.top) / rect.height * 2);
+  cam.updateMatrixWorld();
+  slotRaycaster.setFromCamera(slotNdc, cam);
+  return pickSharedSlot(guides, slotRaycaster, assembly);
+}
+
+function slotLabelKey(side: JigPrintSide) {
+  return side === 'top' ? 'placement.frontSlot' : 'placement.backSlot';
+}
+
+function updateSlotLabel() {
+  if (slotHoverFrame !== null) cancelAnimationFrame(slotHoverFrame);
+  slotHoverFrame = null;
+  hoveredSlot.value = showSharedSlots.value && slotPointer ? pickSlotAt(slotPointer) : null;
+  const side = slotBadgeSide(selectedSlot.value, hoveredSlot.value);
+  const cam = camera.value, canvas = canvasEl.value;
+  const guides = showSharedSlots.value && side ? currentAssembly.value?.getObjectByName(SLOT_GUIDES) : undefined;
+  const slot = guides?.getObjectByName(`pcb-slot-${side}`);
+  if (!side || !slot?.visible || !cam || !canvas) { slotLabel.value = null; return; }
+  slotPoint.copy(slot.userData.anchor).applyMatrix4(slot.matrixWorld).project(cam);
+  if (Math.abs(slotPoint.x) > 1 || Math.abs(slotPoint.y) > 1 || Math.abs(slotPoint.z) > 1) { slotLabel.value = null; return; }
+  const x = Math.round((slotPoint.x + 1) * .5 * canvas.clientWidth);
+  const y = Math.round((1 - slotPoint.y) * .5 * canvas.clientHeight);
+  const last = slotLabel.value;
+  if (last?.side !== side || last.x !== x || last.y !== y) slotLabel.value = { side, x, y };
+}
+
+// The badge is in the visible overlay, while the 3D canvas starts halfway
+// into the sidebar inset. Measure only when layout or the badge text changes.
+function positionSlotBadge() {
+  const label = slotLabel.value, badge = slotBadge.value;
+  if (!label || !badge || !badgeSize.width) return;
+  const placement = layoutSlotBadge(label.x, label.y, badgeSize, badgeBounds);
+  const left = placement.left - badgeBounds.left, top = placement.top - badgeBounds.top;
+  if (badgePosition.left === left && badgePosition.top === top) return;
+  badgePosition = { left, top };
+  badge.style.left = `${left}px`;
+  badge.style.top = `${top}px`;
+}
+watch([slotLabelLayer, slotBadge], ([layer, badge], _, onCleanup) => {
+  const canvas = canvasEl.value;
+  if (!layer || !badge || !canvas) return;
+  badgePosition = { left: NaN, top: NaN };
+  const measure = () => {
+    const visible = layer.getBoundingClientRect(), sceneRect = canvas.getBoundingClientRect();
+    badgeBounds.left = visible.left - sceneRect.left;
+    badgeBounds.right = visible.right - sceneRect.left;
+    badgeBounds.top = visible.top - sceneRect.top;
+    badgeBounds.bottom = visible.bottom - sceneRect.top;
+    const label = badge.getBoundingClientRect();
+    badgeSize.width = label.width;
+    badgeSize.height = label.height;
+    positionSlotBadge();
+  };
+  measure();
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+  observer?.observe(layer);
+  observer?.observe(badge);
+  onCleanup(() => observer?.disconnect());
+}, { flush: 'post' });
+watch(slotLabel, positionSlotBadge, { flush: 'post' });
+
+function clearSlotInteraction() {
+  slotPress.cancel();
+  slotPointer = null;
+  hoveredSlot.value = null;
+  selectedSlot.value = null;
+  slotLabel.value = null;
+  if (slotHoverFrame !== null) cancelAnimationFrame(slotHoverFrame);
+  slotHoverFrame = null;
+}
+
+function setSlotPointer(point: SlotPointerPoint | null) {
+  if (!point && !slotPointer) return;
+  slotPointer = point;
+  // Hover updates an HTML label without redrawing the WebGL scene.
+  if (slotHoverFrame === null) slotHoverFrame = requestAnimationFrame(updateSlotLabel);
+}
+
+function onViewportPointerDown(e: PointerEvent) {
+  onCanvasPointerDown(e);
+  if (!showSharedSlots.value) return;
+  slotPress.down(e);
+  setSlotPointer(null);
+}
+function onViewportPointerMove(e: PointerEvent) {
+  onCanvasPointerMove(e);
+  if (!showSharedSlots.value) return;
+  slotPress.move(e);
+  setSlotPointer(e.isPrimary && e.buttons === 0 && e.pointerType !== 'touch' ? [e.clientX, e.clientY] : null);
+}
+function onViewportPointerUp(e: PointerEvent) {
+  onCanvasPointerUp(e);
+  if (!showSharedSlots.value) return;
+  const clicked = slotPress.up(e);
+  if (!clicked) return;
+  selectedSlot.value = pickSlotAt(clicked);
+  if (!selectedSlot.value) slotPointer = null;
+  else if (e.pointerType !== 'touch') slotPointer = clicked;
+  updateSlotLabel();
+}
+function onViewportPointerLeave() {
+  onCanvasPointerLeave();
+  slotPress.cancel();
+  setSlotPointer(null);
+}
+function onSlotKeyDown(e: KeyboardEvent) {
+  if (!showSharedSlots.value || e.altKey || e.ctrlKey || e.metaKey) return;
+  const side = e.key === '1' ? 'top' : e.key === '2' ? 'bottom' : null;
+  if (!side && e.key !== 'Escape') return;
+  e.preventDefault();
+  e.stopPropagation();
+  slotPointer = null;
+  selectedSlot.value = side;
+  updateSlotLabel();
+}
+
 function applyAssembly(parameterUpdate: boolean) {
   if (!pcbEnvironment && renderer.value) {
     const room = new RoomEnvironment();
@@ -603,7 +774,7 @@ function applyAssembly(parameterUpdate: boolean) {
   }, { ...store.config, insertHeight: effectiveInsertHeight(store.config),
     jigPrintSide: store.config.componentReliefEnabled || placement ? effectiveJigPrintSide(store.config) : undefined,
     placement,
-    sharedPositions: sharedStencil.value ? store.config.stencilPlacements : undefined,
+    sharedPositions: confirmedAssemblyPositions.value,
     screwPositions: store.screwPositions, environmentMap: pcbEnvironment?.texture, palette: modelPalette.value });
   const sameBoard = framedBoardOutline === store.config.pcbOutlinePoints;
   const smoothFraming = sameBoard && !!(currentMesh.value || currentAssembly.value);
@@ -1775,6 +1946,16 @@ watch(activePart, () => {
   renderCurrent();
 });
 
+// Drafts gate both pockets even before the saved CAD parameters change.
+watch(placementPending, scheduleRender);
+
+watch(() => store.config.jigPrintSide, side => {
+  const assembly = currentAssembly.value;
+  if (!sharedStencil.value || placementPending.value || activePart.value !== 'assembly' || !assembly
+    || JIG_PARTS.some(part => displayedPartHashes.get(part) !== partHash(part))) return;
+  if (setSharedJigPrintingSide(assembly, side)) invalidate();
+});
+
 // Advance only when effective geometry changes. Unused defaults and remembered
 // settings must not cancel generation or replace a mesh with the same geometry.
 const geometryRevision = ref(0);
@@ -2103,6 +2284,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   cancelPreviewTasks(["preview", "preload", "metrics"], true);
   disposed = true;
+  clearSlotInteraction();
   cancelCameraMotion();
   ++cacheGeneration;
   ++renderSeq;
@@ -2189,23 +2371,21 @@ async function ensureOutlineReviewed() {
 
 function currentExportPlan(fmt: 'stl' | 'step') {
   const config = store.config;
-  return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length,
-    sharedStencilSheetActive(config));
+  return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length);
 }
 
 const exportPartLabelKeys: Record<ModelExportPart['name'], string> = {
   base: 'preview.base', insert: 'preview.insert', cover: 'preview.cover',
-  insert_top: 'placement.exportTopTray', insert_bottom: 'placement.exportBottomTray',
   stencil_top: 'preview.stencilTop', stencil_bottom: 'preview.stencilBottom',
 };
-const placementExportWarning = {
-  incomplete: 'placement.incompleteExport', 'off-sheet': 'placement.offSheet', 'not-enough-grip': 'placement.notEnoughGrip',
-} as const;
+function exportPartLabel(name: ModelExportPart['name']) {
+  return t(name === 'insert' && sharedStencil.value ? 'placement.dualPocketTray' : exportPartLabelKeys[name]);
+}
 
 function checkPlacementForExport() {
-  const status = placementExportStatus(store);
+  const status = placementStatus.value;
   if (status === 'ready') return true;
-  ElMessage.warning(t(placementExportWarning[status]));
+  ElMessage.warning(t(placementWarnings[status]));
   return false;
 }
 
@@ -2216,7 +2396,7 @@ async function chooseExportProjectName(fmt: 'stl' | 'step', parts: readonly Mode
         h('strong', t('preview.exportScopeLabel')),
         h('span', { class: 'export-scope-count' }, t('preview.exportScopeCount', { count: parts.length, format: fmt.toUpperCase() })),
       ]),
-      h('ul', { class: 'export-scope-parts', role: 'list' }, parts.map(({ name }) => h('li', { key: name }, t(exportPartLabelKeys[name])))),
+      h('ul', { class: 'export-scope-parts', role: 'list' }, parts.map(({ name }) => h('li', { key: name }, exportPartLabel(name)))),
     ]),
     h('p', { class: 'export-name-note' }, t('preview.exportNameMessage')),
   ]);
@@ -2255,7 +2435,7 @@ const exportCount = computed(() => {
 });
 const exportBusyText = computed(() => {
   const step = exportProgress.value;
-  return step?.phase === 'write' ? `${exportCount.value} · ${t(exportPartLabelKeys[step.part])}`
+  return step?.phase === 'write' ? `${exportCount.value} · ${exportPartLabel(step.part)}`
     : t(step?.phase === 'commit' ? 'preview.finalizingExport' : 'preview.exporting');
 });
 const exportButtonLabel = computed(() => {
@@ -2278,7 +2458,7 @@ async function exportAll(fmt: "stl" | "step") {
   const boardRevision = store.outlineReviewRevision;
   const sheetRevision = store.stencilSizeReviewRevision;
   const stillCurrent = () => !disposed && canUseModel.value && boardRevision === store.outlineReviewRevision
-    && sheetRevision === store.stencilSizeReviewRevision && placementExportStatus(store) === 'ready'
+    && sheetRevision === store.stencilSizeReviewRevision && placementStatus.value === 'ready'
     && workSession.captureExport().every((value, index) => Object.is(value, snapshot[index]));
   const verifyCurrent = () => {
     if (stillCurrent()) return true;
@@ -2301,29 +2481,29 @@ async function exportAll(fmt: "stl" | "step") {
     const projectName = await chooseExportProjectName(fmt, parts);
     if (!projectName || !verifyCurrent()) return;
 
-    const readiness = exportReadiness(store, hasData.value);
+    const readiness = exportReadiness(store, hasData.value, photoSizeMismatch.value);
     if (readiness !== 'ready') {
       if (readiness === 'outline') ElMessage.warning(t('preview.reviewOutlineChanged'));
       else if (readiness === 'sheet') ElMessage.warning(t('preview.reviewStencilSizeChanged'));
-      else if (readiness in placementExportWarning) checkPlacementForExport();
+      else if (readiness in placementWarnings) checkPlacementForExport();
       return;
     }
 
-    const shared = sharedStencilSheetActive(store.config);
     // Reuse preview bytes only when their part key matches this captured geometry.
-    // Each of the shared sheet's trays has its own orientation and relief, so
-    // make both through the engine rather than borrowing the visible tray mesh.
-    const exportParts = captureModelExportParts(store.config, parts, fmt === 'stl' && !shared
+    const exportParts = captureModelExportParts(store.config, parts, fmt === 'stl'
       ? (part, params) => {
         const cached = stlCache.value[part];
         return cached?.paramsHash === partHash(part, params) ? cached.bytes : undefined;
       } : undefined);
-    if (shared || (appMode.value === 'jig' && store.config.stencilPlacementEnabled)) {
+    const tray = exportParts.find(part => part.name === 'insert')?.params;
+    const hasOverhang = tray?.component_relief_enabled && (tray.component_relief_regions.some(region => region.overhang)
+      || tray.component_relief_regions_peer.some(region => region.overhang));
+    if (appMode.value === 'jig' && (store.config.stencilPlacementEnabled || hasOverhang)) {
       const failed = await firstInvalidJigTray(exportParts,
         params => invoke<{ valid: boolean; error?: string }>('validate_component_relief', { params }), stillCurrent);
       if (!verifyCurrent()) return;
       if (failed) {
-        ElMessage.error(`${t(exportPartLabelKeys[failed.part])} · ${failed.error || t('relief.regionsRequired')}`);
+        ElMessage.error(`${exportPartLabel(failed.part)} · ${failed.error || t('relief.regionsRequired')}`);
         return;
       }
     }
@@ -2349,8 +2529,7 @@ async function exportAll(fmt: "stl" | "step") {
         verifyCurrent();
         return;
       }
-      const labelKey = e.failedPart && exportPartLabelKeys[e.failedPart];
-      const part = labelKey ? t(labelKey) : e.failedPart;
+      const part = e.failedPart && exportPartLabel(e.failedPart);
       const msg = e.failedPart
         ? t('preview.exportPartFailed', { part, n: e.completed, total: e.total, msg: String(e.originalError) })
         : String(e.originalError);
@@ -2380,7 +2559,7 @@ const partTabs = computed<Array<{ name: PreviewName; label: string; color: strin
     return tabs;
   }
   return [
-    { name: "insert" as PartName, label: t("preview.insert"), color: colorHex(modelPalette.value.parts.insert) },
+    { name: "insert" as PartName, label: exportPartLabel("insert"), color: colorHex(modelPalette.value.parts.insert) },
     { name: "base" as PartName, label: t("preview.base"), color: colorHex(modelPalette.value.parts.base) },
     { name: "cover" as PartName, label: t("preview.cover"), color: colorHex(modelPalette.value.parts.cover) },
     { name: "assembly", label: t("preview.assembly"), color: colorHex(modelPalette.value.assembly) },
@@ -2495,13 +2674,18 @@ watch(partTabs, (tabs) => {
       <div :inert="inspectionOpen || inspectionVisible" class="scene-layer" :data-mode-motion="!inspectionOpen && previewState === 'ready' ? 'scene' : undefined">
       <canvas
         ref="canvasEl"
-        @pointerdown="onCanvasPointerDown"
-        @pointerup="onCanvasPointerUp"
-        @pointermove="onCanvasPointerMove"
-        @pointerleave="onCanvasPointerLeave"
-        @pointercancel="onCanvasPointerLeave"
+        :class="{ 'is-slot-hovered': !!hoveredSlot }"
+        :tabindex="showSharedSlots ? 0 : undefined"
+        :aria-label="showSharedSlots ? t(selectedSlot ? slotLabelKey(selectedSlot) : 'placement.slotOverview') : undefined"
+        :aria-keyshortcuts="showSharedSlots ? '1 2 Escape' : undefined"
+        @pointerdown="onViewportPointerDown"
+        @pointerup="onViewportPointerUp"
+        @pointermove="onViewportPointerMove"
+        @pointerleave="onViewportPointerLeave"
+        @pointercancel="onViewportPointerLeave"
+        @keydown="onSlotKeyDown"
       />
-      <!-- 测量标签:直线/水平/垂直三色数值,定位由各线 3D 中点投影得到 -->
+      <!-- 测量标签:直线/水平/垂直三色数值,定位由各线 3D 中点投影坐标定位 -->
       <div v-if="measureTags.length" class="measure-layer">
         <span
           v-for="tag in measureTags"
@@ -2513,6 +2697,12 @@ watch(partTabs, (tabs) => {
       </div>
       </div>
       <div :inert="inspectionOpen || inspectionVisible" class="preview-overlays">
+      <div v-if="showSharedSlots && slotLabel" ref="slotLabelLayer" class="slot-label-layer" aria-hidden="true">
+        <span :key="slotLabel.side" ref="slotBadge" class="slot-position-badge" :class="slotLabel.side"
+          :style="{ '--slot-badge-inset': SLOT_BADGE_INSET + 'px' }">
+          <i class="slot-badge-dot" />{{ t(slotLabelKey(slotLabel.side)) }}
+        </span>
+      </div>
       <div v-if="showModelTools" class="viewport-dock">
         <div class="viewport-tools" role="group" :aria-label="t('preview.viewControls')" @pointerdown.stop @wheel.stop @dblclick.stop>
           <!-- 视图快捷切换 -->
@@ -2545,7 +2735,7 @@ watch(partTabs, (tabs) => {
           </button>
         </div>
         <div class="viewport-hint" :class="{ 'measure-hint': measureMode }">
-          <span v-if="currentAssembly" class="assembly-caption">{{ t('preview.assemblyHint') }}</span>
+          <span v-if="currentAssembly" class="assembly-caption">{{ t(showSharedSlots ? 'placement.slotOverviewHint' : 'preview.assemblyHint') }}</span>
           {{ t(measureMode ? 'preview.measureHint' : 'preview.hint') }}
         </div>
       </div>
@@ -2639,8 +2829,36 @@ watch(partTabs, (tabs) => {
           <span class="empty-line2" :class="{ 'import-error': props.importError }">{{ props.importError || t(appMode === 'stencil' ? 'preview.emptyLine2Stencil' : 'preview.emptyLine2') }}</span>
         </button>
       </div>
-      <div v-else-if="previewState === 'placement-pending'" key="placement-pending" class="overlay warning" role="status">
-        <span>{{ t('placement.previewPending') }}</span>
+      <div v-else-if="previewState === 'placement-pending'" key="placement-pending" class="stencil-setup-state">
+        <div class="stencil-setup" @pointerdown.stop @wheel.stop @dblclick.stop>
+          <svg viewBox="0 0 72 46" width="72" height="46" class="stencil-setup-diagram" aria-hidden="true">
+            <rect x="6" y="5" width="60" height="36" rx="5" class="stencil-setup-sheet" />
+            <path d="M12 11h1m46 0h1M12 35h1m46 0h1" class="stencil-setup-posts" />
+            <rect v-for="(slot, index) in placementSetupSlots" :key="slot.side" :x="placementSetupSlots.length === 1 ? 26.5 : 15 + 23 * index" y="15"
+              width="19" height="16" rx="2.5" class="stencil-setup-pocket" :class="[slot.side, { 'is-confirmed': slot.confirmed }]" />
+          </svg>
+          <div class="stencil-setup-copy" role="status">
+            <h2>{{ t(placementSetupTitle) }}</h2>
+            <p>{{ t(placementPreviewHint) }}</p>
+            <ul class="stencil-setup-statuses">
+              <li v-for="slot in placementSetupSlots" :key="slot.side" class="stencil-setup-chip"
+                :class="[slot.side, { 'is-confirmed': slot.confirmed }]">
+                <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                  <path v-if="slot.confirmed" d="m2.5 6 2.2 2.2 4.8-4.7" />
+                  <circle v-else cx="6" cy="6" r="3" />
+                </svg>
+                <span>{{ t(slot.label) }}</span>
+                <span>{{ t(slot.confirmed ? 'placement.faceConfirmed' : 'placement.facePending') }}</span>
+              </li>
+            </ul>
+          </div>
+          <button type="button" class="stencil-setup-action" @click="emit('reviewStencilPlacement')">
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+              <path d="M13 8H3.5m0 0 3.7-3.7M3.5 8l3.7 3.7" />
+            </svg>
+            {{ t('placement.setupAction') }}
+          </button>
+        </div>
       </div>
       <div v-else-if="previewState === 'panel'" key="panel" class="overlay" role="status">{{ t('gerber.panelDialogTitle') }}</div>
       <div v-else-if="previewState === 'parsing' || previewState === 'checking' || previewState === 'rendering'" key="loading" class="overlay" role="status">
@@ -3115,6 +3333,27 @@ canvas {
   cursor: crosshair;
 }
 
+canvas.is-slot-hovered { cursor: pointer; }
+canvas:focus-visible { outline: 2px solid var(--interaction-ink); outline-offset: -2px; }
+.slot-label-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.slot-position-badge {
+  position: absolute; display: inline-flex; align-items: center; gap: 5px;
+  max-inline-size: calc(100% - 2 * var(--slot-badge-inset));
+  padding: 4px 8px; overflow-wrap: anywhere;
+  border: 1px solid var(--surface-line); border-radius: var(--radius-full);
+  background: var(--surface-raised); color: var(--text-default);
+  font-size: 11px; font-weight: 600; line-height: 1.35;
+  animation: slot-badge-reveal var(--motion-fast) var(--ease-out) both;
+}
+.slot-position-badge.top { --slot-color: var(--measure-selection-a); }
+.slot-position-badge.bottom { --slot-color: var(--measure-selection-b); }
+.slot-badge-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--slot-color); }
+@keyframes slot-badge-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .slot-position-badge { animation: none; } }
+
 /* 测量文字层:不影响鼠标交互,标签由 3D 中点投影坐标定位 */
 .measure-layer {
   position: absolute;
@@ -3365,6 +3604,81 @@ canvas {
   margin: 0;
   font-size: 11px;
   color: var(--text-tertiary);
+}
+
+/* A shared sheet needs two confirmed locations before a real tray can render. */
+.stencil-setup-state {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  justify-items: center;
+  align-items: safe center;
+  padding: 14px;
+  overflow: auto;
+  pointer-events: auto;
+}
+.stencil-setup {
+  width: min(100%, 328px);
+  box-sizing: border-box;
+  padding: 22px 20px 18px;
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  border: 1px solid var(--surface-line);
+  border-radius: var(--radius-16, 16px);
+  background: var(--surface-raised);
+  color: var(--text-default);
+  text-align: center;
+}
+.stencil-setup .top { --setup-slot: var(--measure-selection-a); }
+.stencil-setup .bottom { --setup-slot: var(--measure-selection-b); }
+.stencil-setup-diagram { color: var(--text-secondary); }
+.stencil-setup-sheet { fill: var(--surface-well); stroke: var(--surface-line); stroke-width: 1.25; }
+.stencil-setup-posts { stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; opacity: .55; }
+.stencil-setup-pocket { fill: none; stroke: currentColor; stroke-width: 1.2; stroke-dasharray: 2.5 2; }
+.stencil-setup-pocket.is-confirmed { fill: color-mix(in srgb, var(--setup-slot) 16%, var(--surface-well)); stroke: var(--setup-slot); stroke-dasharray: none; }
+.stencil-setup-copy { display: grid; justify-items: center; gap: 6px; min-width: 0; }
+.stencil-setup h2 { margin: 0; font-size: 16px; line-height: 1.35; font-weight: var(--font-weight-strong, 600); }
+.stencil-setup p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.stencil-setup-statuses { padding: 0; margin: 6px 0 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; list-style: none; }
+.stencil-setup-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-well);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.stencil-setup-chip svg, .stencil-setup-action svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.stencil-setup-chip.is-confirmed { color: var(--text-default); }
+.stencil-setup-chip.is-confirmed svg { color: var(--setup-slot); }
+.stencil-setup-action {
+  min-height: 34px;
+  padding: 5px 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--surface-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--surface-raised);
+  color: var(--interaction-ink, var(--bg-brand));
+  font: inherit;
+  font-size: 12px;
+  font-weight: var(--font-weight-strong, 600);
+  cursor: pointer;
+  transition: background 160ms var(--ease-out);
+}
+.stencil-setup-action:hover { background: var(--surface-well); }
+.stencil-setup-action:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .stencil-setup-action { transition: none; }
 }
 
 /* Overlays */

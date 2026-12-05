@@ -143,9 +143,15 @@ function onDragLeave() {
   dragOver.value = false;
 }
 
+// The active photo dialog owns native drops, including invalid drops.
+function photoDialogOwnsDrop() {
+  return !!document.querySelector('.stencil-photo-dialog .photo-align')?.getClientRects().length;
+}
+
 // 处理 Tauri 拖入的文件路径 — 调用 Rust 读取字节
 async function processDroppedPaths(paths: string[]) {
-  if (!paths || paths.length === 0) return;
+  dragOver.value = false;
+  if (!paths?.length || photoDialogOwnsDrop()) return;
   const path = paths[0];
   await session.processSource(() => readDroppedGerber(path));
 }
@@ -175,7 +181,7 @@ onMounted(async () => {
       (e) => processDroppedPaths(e.payload.paths)
     );
     unlistenEnter = await register("tauri://drag-enter", () => {
-      dragOver.value = true;
+      dragOver.value = !photoDialogOwnsDrop();
     });
     unlistenLeave = await register("tauri://drag-leave", () => {
       dragOver.value = false;

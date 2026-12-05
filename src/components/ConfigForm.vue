@@ -110,7 +110,14 @@ async function revealStencilSize(force = false, mayFocus = () => false) {
   });
 }
 
-defineExpose({ revealStencilSize });
+const stencilPlacementForm = ref<InstanceType<typeof StencilPlacementForm> | null>(null);
+function revealStencilPlacement(mayFocus: () => boolean) {
+  stencilPlacementForm.value?.reveal(mayFocus, {
+    slider: lipControl.value?.querySelector<HTMLElement>('#jig-stencil-lip') ?? null,
+    max: lipMax.value,
+  });
+}
+defineExpose({ revealStencilSize, revealStencilPlacement });
 onBeforeUnmount(cancelStencilReveal);
 // Stop an old guide animation when its target changes. Review state lives in the store.
 watch(() => [c.value.gerberFilename, c.value.pcbOutlinePoints, c.value.stencilSizeX, c.value.stencilSizeY], () => {
@@ -141,6 +148,7 @@ onBeforeMount(() => {
 //   都不小于 PCB 槽,否则 PCB 边缘悬空。与 store / Python 同源。
 const lipMax = computed(() => Math.max(0, Math.floor(stencilLipMax(c.value) * 10) / 10));
 const lipValue = computed(() => Math.min(Math.max(0, c.value.stencilLip ?? 0), lipMax.value));
+const lipControl = ref<HTMLElement | null>(null);
 // Both segments share the available travel on the limiting axis, not the PCB area.
 const lipPercentTenths = computed(() => lipMax.value > 0 ? Math.round(1000 * lipValue.value / lipMax.value) : null);
 function onLipChange(v: number | number[]) {
@@ -279,6 +287,7 @@ function applyPreset(id: string) {
     </section>
 
     <ComponentReliefForm />
+    <StencilPlacementForm ref="stencilPlacementForm" />
 
     <!-- 钢网(基本:按板子自动推荐,可改成实际购买的钢网尺寸;长宽独立可矩形) -->
     <section ref="stencilSizeSection" class="parameter-section stencil-size-section" :aria-label="t('config.stencil')">
@@ -337,8 +346,6 @@ function applyPreset(id: string) {
     </MotionCollapse>
     </section>
 
-    <StencilPlacementForm />
-
     <section class="parameter-section lip-section" :aria-label="t('config.platterLipGroup')">
       <div class="section-label lip-section-heading">{{ t('config.platterLipGroup') }}</div>
       <div class="platter-lip-card">
@@ -349,7 +356,7 @@ function applyPreset(id: string) {
             <strong class="lip-current">{{ lipValue.toFixed(1) }}<small>mm</small></strong>
           </template>
           <template #control>
-            <div class="lip-proportion" :class="{ unavailable: lipPercentTenths === null }">
+            <div ref="lipControl" class="lip-proportion" :class="{ unavailable: lipPercentTenths === null }">
               <el-slider id="jig-stencil-lip" :aria-label="t('config.stencilLip')"
                 :model-value="lipValue"
                 @update:model-value="onLipChange"

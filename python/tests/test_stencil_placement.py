@@ -280,5 +280,144 @@ class SharedStencilFrames(unittest.TestCase):
                 build(raw)
 
 
+class TwoPocketTray(unittest.TestCase):
+    def shared_params(self, **overrides):
+        # C4B-sized tray with both sides in the same physical stencil orientation.
+        p = params(pcb_size_x=50, pcb_size_y=24, stencil_size_x=100, stencil_size_y=100,
+                   jig_size=135, stencil_lip=8, shared_stencil_tray=True, jig_print_side="top",
+                   pcb_placement={"x": 0.02, "y": 22.05, "quarter": 2, "stencil_flipped": True},
+                   pcb_placement_peer={"x": 0, "y": -22.13, "quarter": 2, "stencil_flipped": True})
+        p.update(overrides)
+        return p
+
+    def test_one_physical_solid_has_both_pockets_at_the_same_datum(self):
+        raw = self.shared_params()
+        self.assertEqual(jg.validate_component_relief(raw), {"valid": True})
+        tray = jg.build_insert(raw)
+        self.assertEqual(len(tray.solids()), 1)
+        z = raw["insert_height"] - 0.5
+        for y in (22.05, -22.13):
+            self.assertFalse(inside(tray, 0, y, z), y)
+            self.assertTrue(inside(tray, 0, y, 6), y)
+        self.assertTrue(inside(tray, 0, 0, z))  # real locating wall between slots
+
+    def test_each_pocket_has_its_own_mirrored_hole_relief_and_eject(self):
+        # A canonical (-16,+6) hole becomes (+16,+16.05) in the top slot,
+        # (+16,-16.13) in the bottom slot (mirror before the half turn).
+        hole = [[-17, 5], [-15, 5], [-15, 7], [-17, 7]]
+        # Same ID is allowed because the two faces are independently authored.
+        def region(depth, x, y):
+            return {"id": "component", "shape": "rect", "x": x, "y": y,
+                    "width": 4, "height": 4, "depth": depth}
+        raw = self.shared_params(pcb_outline_holes=[hole], eject_slot_width=22.0,
+                                 eject_hole_diameter=8, component_relief_enabled=True,
+                                 component_relief_regions=[region(1, -10, 6)],
+                                 component_relief_regions_peer=[region(4, -10, 6)])
+        self.assertEqual(jg.validate_component_relief(raw), {"valid": True})
+        tray = jg.build_insert(raw)
+        self.assertEqual(len(tray.solids()), 1)
+        for y in (16.05, -16.13):
+            self.assertFalse(inside(tray, 16, y, 0.2), y)
+            self.assertTrue(inside(tray, -16, y, 0.2), y)
+        for y in (22.05, -22.13):
+            self.assertFalse(inside(tray, 0, y, 0.2), y)
+            self.assertTrue(inside(tray, 6, y, 0.2), y)
+        self.assertFalse(inside(tray, 10, 16.05, 5.8))
+        self.assertTrue(inside(tray, 10, 16.05, 5.0))
+        self.assertFalse(inside(tray, 10, -16.13, 3.0))
+        self.assertTrue(inside(tray, 10, -16.13, 2.0))
+        self.assertTrue(inside(tray, -10, -16.13, 5.8))
+
+        swapped = dict(raw, jig_print_side="bottom", pcb_placement=raw["pcb_placement_peer"],
+                       pcb_placement_peer=raw["pcb_placement"],
+                       component_relief_regions=raw["component_relief_regions_peer"],
+                       component_relief_regions_peer=raw["component_relief_regions"])
+        self.assertAlmostEqual(jg.build_insert(swapped).volume, tray.volume, places=6)
+
+    def test_overhang_follows_each_pocket_through_mirror_rotation_and_offset(self):
+        edge = {"id": "antenna", "shape": "rect", "x": 8, "y": -11.5,
+                "width": 9, "height": 7, "overhang": True}
+        raw = self.shared_params(component_relief_enabled=True,
+                                 component_relief_regions=[edge], component_relief_regions_peer=[edge])
+        self.assertEqual(jg.validate_component_relief(raw), {"valid": True})
+        tray = jg.build_insert(raw)
+        self.assertTrue(tray.is_valid)
+        self.assertEqual(len(tray.solids()), 1)
+        for y in (36.05, -36.13):
+            self.assertFalse(inside(tray, -8, y, 7.5))
+            self.assertTrue(inside(tray, -8, y, 3.3))
+            self.assertTrue(inside(tray, 8, y, 7.5))
+        self.assertTrue(inside(tray, 0, 0, 7.5))
+
+    def test_overhang_protects_the_other_slot_and_shared_wall(self):
+        edge = {"id": "antenna", "shape": "rect", "x": 0, "y": 11.5,
+                "width": 10, "height": 8, "overhang": True}
+        raw = self.shared_params(component_relief_enabled=True, component_relief_regions=[edge],
+                                 pcb_placement={"x": 0, "y": 14, "quarter": 2},
+                                 pcb_placement_peer={"x": 0, "y": -14, "quarter": 2})
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+        # Each pocket misses the other's slot, but the two notches together
+        # would remove the small locating wall between them.
+        facing = dict(edge, y=10)
+        self.assertTrue(jg.validate_component_relief(dict(raw, component_relief_regions=[facing]))["valid"])
+        self.assertFalse(jg.validate_component_relief(dict(raw, component_relief_regions=[facing],
+                                                         component_relief_regions_peer=[facing]))["valid"])
+
+    def test_bottom_editor_merges_only_its_own_regions_at_shared_height(self):
+        def region(identity, x, depth):
+            return {"id": identity, "shape": "rect", "x": x, "y": 0,
+                    "width": 4, "height": 4, "depth": depth}
+        same_sheet = self.shared_params(component_relief_enabled=True)
+        raw = dict(same_sheet, jig_print_side="bottom", pcb_placement=same_sheet["pcb_placement_peer"],
+                   pcb_placement_peer=same_sheet["pcb_placement"],
+                   component_relief_regions=[region("a", -5, 6), region("b", 2, 6)],
+                   component_relief_regions_peer=[region("a", 12, 1)])
+        merged = jg.merge_component_relief(raw, selected_ids=["a", "b"])
+        self.assertTrue(merged["valid"], merged)
+        self.assertEqual(merged["merged"], 1)
+        self.assertEqual(merged["regions"][0]["depth"], 6)
+        self.assertAlmostEqual(merged["regions"][0]["x"], -1.5)
+        raw["component_relief_regions"] = merged["regions"]
+        tray = jg.build_insert(raw)
+        # Deeper bottom relief extends the common height to 8.8. The two
+        # pockets share a 7.2 mm support datum, not the old 6.4 mm plane.
+        self.assertTrue(inside(tray, 8, -22.13, 7.1))
+        self.assertFalse(inside(tray, 8, -22.13, 7.3))
+        self.assertTrue(inside(tray, 8, 22.05, 7.1))
+        self.assertFalse(inside(tray, 8, 22.05, 7.3))
+        self.assertTrue(inside(tray, 1, -22.13, 1.1))
+        self.assertFalse(inside(tray, 1, -22.13, 1.3))
+
+    def test_opposing_takeout_notches_keep_a_real_separator(self):
+        # One user can enable opposite takeout notches; each notch must not
+        # bite through the 0.4 mm wall left between the PCB slots.
+        raw = self.shared_params(pcb_placement={"x": 0, "y": 14, "quarter": 0},
+                                 pcb_placement_peer={"x": 0, "y": -14, "quarter": 0},
+                                 pry_notch_sides=["up", "down"])
+        self.assertEqual(jg.validate_component_relief(raw), {"valid": True})
+        tray = jg.build_insert(raw)
+        self.assertTrue(inside(tray, 0, 0, 7.5))
+        self.assertFalse(inside(tray, 0, 27, 7.5))
+        self.assertFalse(inside(tray, 0, -27, 7.5))
+
+    def test_invalid_shared_tray_never_builds_a_one_pocket_fallback(self):
+        poses = self.shared_params()
+        missing = dict(poses, pcb_placement_peer=None)
+        flipped = dict(poses, pcb_placement_peer=dict(poses["pcb_placement_peer"], stencil_flipped=False))
+        overlapping = dict(poses, pcb_placement_peer=dict(poses["pcb_placement_peer"], y=15))
+        narrow_wall = dict(poses, pcb_placement_peer=dict(poses["pcb_placement_peer"], y=-2.6))
+        unsupported = dict(poses, component_relief_enabled=True, component_relief_regions_peer=[{
+            "id": "all", "shape": "rect", "x": 0, "y": 0, "width": 51, "height": 25, "through": True,
+        }])
+        for p, explanation in ((missing, "位置"), (flipped, "朝向"), (overlapping, "重叠"),
+                               (narrow_wall, "间隔"), (unsupported, "承托")):
+            with self.subTest(explanation=explanation):
+                decision = jg.validate_component_relief(p)
+                self.assertFalse(decision["valid"])
+                self.assertIn(explanation, decision["error"])
+                with self.assertRaisesRegex(ValueError, explanation):
+                    jg.build_insert(p)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,7 @@
 import { platterHalfXY, windowHalfXY, type AppConfig } from '../stores/config';
-import { activeBoardPlacement, frameContactAllowance, sharedSlotProfile } from './stencil-placement';
+import type { JigPrintSide } from './component-relief';
+import { activeBoardPlacement, boardOutlineForPlacement, frameContactAllowance, isValidPlacement, placeBoardRing,
+  sharedSlotProfile, sharedStencilSheetActive, STENCIL_SIDES, type BoardPlacement } from './stencil-placement';
 
 /** Same centred, per-axis nominal dimensions as the jig model. SVG masks compute the
  * visible contact as metal sheet minus window, including zero overlap cases.
@@ -11,7 +13,9 @@ export function clampPlan(c: AppConfig) {
   const { compact } = sharedSlotProfile(c);
   const radius = compact ? 0 : Math.max(0, Math.min(c.platterCornerRadius ?? 4.5, Math.min(platter.hx, platter.hy) - .5));
   const windowRadius = Math.min(radius, c.windowGap + .5);
-  const loss = activeBoardPlacement(c) && !compact ? frameContactAllowance(c) : 0;
+  const hasPlacement = sharedStencilSheetActive(c)
+    ? STENCIL_SIDES.some(side => isValidPlacement(c.stencilPlacements[side])) : !!activeBoardPlacement(c);
+  const loss = hasPlacement && !compact ? frameContactAllowance(c) : 0;
   const halfX = Math.max(c.stencilSizeX / 2, window.hx + loss, c.pcbSizeX / 2);
   const halfY = Math.max(c.stencilSizeY / 2, window.hy + loss, c.pcbSizeY / 2);
   const scale = Math.min(264 / Math.max(1, halfX * 2), 142 / Math.max(1, halfY * 2));
@@ -32,4 +36,24 @@ export function pcbPlanPath(outline: readonly (readonly [number, number])[], hol
     ? `M${points.map(([x, y]) => `${x},${y}`).join('L')}Z` : '';
   return outline.length >= 3 ? [ring(outline), ...holes.map(ring)].join(' ')
     : `M${-width / 2},${-height / 2}h${width}v${height}h${-width}Z`;
+}
+
+/** Independent of clamp dimensions so changing grip need not retrace an outline. */
+export function clampBoardPaths(c: AppConfig): Array<{ side: JigPrintSide | null; path: string }> {
+  function placedPath(side: JigPrintSide, pose: BoardPlacement) {
+    return pcbPlanPath(placeBoardRing(boardOutlineForPlacement(c), side, pose),
+      c.pcbOutlineHoles.map(ring => placeBoardRing(ring, side, pose)), c.pcbSizeX, c.pcbSizeY);
+  }
+  if (sharedStencilSheetActive(c)) {
+    // The stored poses already live in fixture coordinates. Render them as
+    // specified even for an invalid combination; the existing warnings explain
+    // why unlike physical sheet orientations cannot produce a shared tray.
+    return STENCIL_SIDES.flatMap(side => {
+      const pose = c.stencilPlacements[side];
+      return isValidPlacement(pose) ? [{ side, path: placedPath(side, pose) }] : [];
+    });
+  }
+  const pose = activeBoardPlacement(c);
+  return [{ side: null, path: pose ? placedPath(c.jigPrintSide, pose)
+    : pcbPlanPath(c.pcbOutlinePoints, c.pcbOutlineHoles, c.pcbSizeX, c.pcbSizeY) }];
 }

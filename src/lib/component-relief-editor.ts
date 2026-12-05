@@ -168,6 +168,20 @@ export function reliefEditorBounds(outline: ReadonlyArray<readonly [number, numb
   return { minX: -w / 2, maxX: w / 2, minY: -h / 2, maxY: h / 2 };
 }
 
+/** Fit saved cross-edge shapes without interpreting the viewport as the tray limit. */
+export function reliefAreaBounds(board: ReliefBounds, regions: readonly ComponentReliefRegion[], workMargin = 0): ReliefBounds {
+  const visible = { minX: board.minX - workMargin, minY: board.minY - workMargin,
+    maxX: board.maxX + workMargin, maxY: board.maxY + workMargin };
+  for (const region of regions) {
+    if (!region.overhang) continue;
+    visible.minX = Math.min(visible.minX, region.x - region.width / 2);
+    visible.maxX = Math.max(visible.maxX, region.x + region.width / 2);
+    visible.minY = Math.min(visible.minY, region.y - region.height / 2);
+    visible.maxY = Math.max(visible.maxY, region.y + region.height / 2);
+  }
+  return visible;
+}
+
 export function clampReliefPoint(point: ReliefPoint, bounds: ReliefBounds): ReliefPoint {
   return { x: clamp(point.x, bounds.minX, bounds.maxX), y: clamp(point.y, bounds.minY, bounds.maxY) };
 }
@@ -289,6 +303,74 @@ function strictlyInRing(point: ReliefPoint, ring: Ring): boolean {
   return !ring.some((a, index) => pointOnSegment(pair, a, ring[(index + 1) % ring.length])) && pointInRing(point, ring);
 }
 
+/** Parameters where this segment crosses a polygon boundary. */
+function edgeIntervals(a: Ring[number], b: Ring[number], boundaries: ReadonlyArray<Ring>) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], length2 = dx * dx + dy * dy;
+  if (length2 < EPSILON ** 2) return [];
+  const fractions = [0, 1];
+  for (const ring of boundaries) for (let j = 0; j < ring.length; j++) {
+    const c = ring[j], d = ring[(j + 1) % ring.length];
+    const ex = d[0] - c[0], ey = d[1] - c[1], divisor = dx * ey - dy * ex;
+    if (Math.abs(divisor) > EPSILON) {
+      const t = ((c[0] - a[0]) * ey - (c[1] - a[1]) * ex) / divisor;
+      const u = ((c[0] - a[0]) * dy - (c[1] - a[1]) * dx) / divisor;
+      if (t > 0 && t < 1 && u >= -EPSILON && u <= 1 + EPSILON) fractions.push(t);
+    } else if (Math.abs(cross(a, b, c)) <= EPSILON) {
+      const projection = (p: Ring[number]) => ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2;
+      for (const t of [projection(c), projection(d)]) if (t > 0 && t < 1) fractions.push(t);
+    }
+  }
+  return fractions.sort((x, y) => x - y);
+}
+
+function regionSegmentInterior(region: ComponentReliefRegion, a: Ring[number], b: Ring[number]): boolean {
+  const epsilon = 1e-7;
+  if (region.shape === 'circle') {
+    const ax = (a[0] - region.x) / (region.width / 2), ay = (a[1] - region.y) / (region.height / 2);
+    const dx = (b[0] - a[0]) / (region.width / 2), dy = (b[1] - a[1]) / (region.height / 2);
+    const length = dx * dx + dy * dy;
+    const fraction = length ? clamp(-(ax * dx + ay * dy) / length, 0, 1) : 0;
+    return (ax + fraction * dx) ** 2 + (ay + fraction * dy) ** 2 < 1 - epsilon;
+  }
+  // An inset keeps coincident boundary segments and tangency from counting.
+  const minX = region.x - region.width / 2 + epsilon, maxX = region.x + region.width / 2 - epsilon;
+  const minY = region.y - region.height / 2 + epsilon, maxY = region.y + region.height / 2 - epsilon;
+  let lo = 0, hi = 1;
+  for (const [start, delta, min, max] of [[a[0], b[0] - a[0], minX, maxX], [a[1], b[1] - a[1], minY, maxY]]) {
+    if (Math.abs(delta) < epsilon) { if (start < min || start > max) return false; }
+    else {
+      const t1 = (min - start) / delta, t2 = (max - start) / delta;
+      lo = Math.max(lo, Math.min(t1, t2)); hi = Math.min(hi, Math.max(t1, t2));
+      if (lo > hi) return false;
+    }
+  }
+  return lo <= hi;
+}
+
+function exteriorRing(outline: Ring, width: number, height: number): Ring {
+  if (outline.length >= 3) return outline;
+  const { minX, maxX, minY, maxY } = reliefEditorBounds(outline, width, height);
+  return [[minX, minY], [maxX, minY], [maxX, maxY], [minX, maxY]];
+}
+
+/** A connected relief crosses the outer edge if that edge passes through its
+ * interior. A tangent, a coincident edge, or a board hole will not qualify. */
+export function reliefRegionCrossesBoardEdge(region: ComponentReliefRegion, outline: Ring, width: number, height: number): boolean {
+  const exterior = exteriorRing(outline, width, height);
+  if (region.shape !== 'polygon') return exterior.some((a, i) => regionSegmentInterior(region, a, exterior[(i + 1) % exterior.length]));
+  const points = region.points ?? [];
+  const polygon = [points];
+  return exterior.some((a, i) => {
+    const b = exterior[(i + 1) % exterior.length];
+    const fractions = edgeIntervals(a, b, polygon);
+    return fractions.some((t, j) => {
+      if (j === 0 || t - fractions[j - 1] < EPSILON) return false;
+      const mid = (t + fractions[j - 1]) / 2;
+      return strictlyInRing({ x: a[0] + (b[0] - a[0]) * mid, y: a[1] + (b[1] - a[1]) * mid }, points);
+    });
+  });
+}
+
 /** Split a polygon edge at every PCB boundary crossing. Its open subsegments
  * either lie fully in PCB material or fully outside it, including concave boards
  * and internal holes. A tiny inward probe resolves coincident boundary edges. */
@@ -305,20 +387,7 @@ function polygonIntersectsBoard(points: Ring, exterior: Ring, holes: ReadonlyArr
   for (let i = 0; i < points.length; i++) {
     const a = points[i], b = points[(i + 1) % points.length];
     const dx = b[0] - a[0], dy = b[1] - a[1], length = Math.hypot(dx, dy);
-    const fractions = [0, 1];
-    for (const ring of boundaries) for (let j = 0; j < ring.length; j++) {
-      const c = ring[j], d = ring[(j + 1) % ring.length];
-      const ex = d[0] - c[0], ey = d[1] - c[1], divisor = dx * ey - dy * ex;
-      if (Math.abs(divisor) > EPSILON) {
-        const t = ((c[0] - a[0]) * ey - (c[1] - a[1]) * ex) / divisor;
-        const u = ((c[0] - a[0]) * dy - (c[1] - a[1]) * dx) / divisor;
-        if (t > 0 && t < 1 && u >= -EPSILON && u <= 1 + EPSILON) fractions.push(t);
-      } else if (Math.abs(cross(a, b, c)) <= EPSILON) {
-        const projection = (p: readonly [number, number]) => ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (length * length);
-        for (const t of [projection(c), projection(d)]) if (t > 0 && t < 1) fractions.push(t);
-      }
-    }
-    fractions.sort((x, y) => x - y);
+    const fractions = edgeIntervals(a, b, boundaries);
     for (let j = 1; j < fractions.length; j++) {
       if (fractions[j] - fractions[j - 1] < EPSILON) continue;
       const t = (fractions[j] + fractions[j - 1]) / 2;
@@ -336,37 +405,12 @@ function polygonIntersectsBoard(points: Ring, exterior: Ring, holes: ReadonlyArr
  * not count. Test real circle/segment distance rather than sampling a polygon. */
 export function reliefRegionIntersectsBoard(region: ComponentReliefRegion, outline: ReadonlyArray<readonly [number, number]>,
   holes: ReadonlyArray<ReadonlyArray<readonly [number, number]>>, width: number, height: number): boolean {
-  const bounds = reliefEditorBounds(outline, width, height);
-  const exterior = outline.length >= 3 ? outline : [[bounds.minX, bounds.minY], [bounds.maxX, bounds.minY],
-    [bounds.maxX, bounds.maxY], [bounds.minX, bounds.maxY]] as Array<[number, number]>;
+  const exterior = exteriorRing(outline, width, height);
   if (region.shape === 'polygon') return polygonIntersectsBoard(region.points ?? [], exterior, holes);
   if (pointInRing(region, exterior) && !holes.some(hole => pointInRing(region, hole))) return true;
-  const epsilon = 1e-7;
-  const segmentInside = (a: readonly [number, number], b: readonly [number, number]) => {
-    if (region.shape === 'circle') {
-      const ax = (a[0] - region.x) / (region.width / 2), ay = (a[1] - region.y) / (region.height / 2);
-      const dx = (b[0] - a[0]) / (region.width / 2), dy = (b[1] - a[1]) / (region.height / 2);
-      const length = dx * dx + dy * dy;
-      const fraction = length ? clamp(-(ax * dx + ay * dy) / length, 0, 1) : 0;
-      return (ax + fraction * dx) ** 2 + (ay + fraction * dy) ** 2 < 1 - epsilon;
-    }
-    // Clip against a minimally inset rectangle so touching its border is rejected.
-    const minX = region.x - region.width / 2 + epsilon, maxX = region.x + region.width / 2 - epsilon;
-    const minY = region.y - region.height / 2 + epsilon, maxY = region.y + region.height / 2 - epsilon;
-    let lo = 0, hi = 1;
-    for (const [start, delta, min, max] of [[a[0], b[0] - a[0], minX, maxX], [a[1], b[1] - a[1], minY, maxY]]) {
-      if (Math.abs(delta) < epsilon) { if (start < min || start > max) return false; }
-      else {
-        const t1 = (min - start) / delta, t2 = (max - start) / delta;
-        lo = Math.max(lo, Math.min(t1, t2)); hi = Math.min(hi, Math.max(t1, t2));
-        if (lo > hi) return false;
-      }
-    }
-    return lo <= hi;
-  };
   for (const ring of [exterior, ...holes]) {
     for (let index = 0; index < ring.length; index++) {
-      if (segmentInside(ring[index], ring[(index + 1) % ring.length])) return true;
+      if (regionSegmentInterior(region, ring[index], ring[(index + 1) % ring.length])) return true;
     }
   }
   return false;

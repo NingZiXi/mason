@@ -209,6 +209,81 @@ watch([guide, () => props.active], ([element, active], _, onCleanup) => {
       <path class="dimension trace-dimension motion" pathLength="1" d="M132 16v36" />
       <path class="dimension dimension-reveal" d="m40 5-4 3 4 3m78-6 4 3-4 3m11 9 3-4 3 4m-6 28 3 4 3-4" />
     </g>
+    <g v-else-if="topic === 'placementOffset'">
+      <!-- The steel sheet and its openings are fixed. Only the tray slot moves. -->
+      <rect class="metal" x="21" y="7" width="118" height="46" rx="3" />
+      <path class="guide-line placement-reference" d="M64 25h22l7 7v8H64Z" />
+      <path class="placement-axis" d="M75 32h7m-3.5-3.5v7" />
+      <path class="pcb placement-outline motion" style="--start:translate(-32px,6px)" d="M96 19h22l7 7v8H96Z" />
+      <g class="well placement-apertures">
+        <rect x="100" y="22" width="3" height="3.5" rx=".5" />
+        <rect x="106" y="22" width="3" height="3.5" rx=".5" />
+        <rect x="112" y="22" width="3" height="3.5" rx=".5" />
+        <rect x="113" y="28" width="7" height="2.5" rx=".5" />
+      </g>
+      <path class="dimension dimension-reveal" d="M79 45h31m-3-3 3 3-3 3" />
+    </g>
+    <g v-else-if="topic === 'placementShared'">
+      <!-- Both aperture groups arrive at their own slot on a single sheet. -->
+      <rect class="metal" x="22" y="7" width="116" height="46" rx="3" />
+      <path class="pcb placement-outline motion" style="--start:translate(-4px,-4px)" d="M33 22h29l7 7v13H33Z" />
+      <path class="plate placement-peer motion" style="--start:translate(4px,4px)" d="M88 16h33v20H85V23Z" />
+      <g class="well placement-apertures">
+        <rect x="39" y="29" width="4" height="5" rx=".5" />
+        <rect x="46" y="29" width="4" height="5" rx=".5" />
+        <rect x="53" y="29" width="4" height="5" rx=".5" />
+        <rect x="96" y="21" width="5" height="3" rx=".5" />
+        <rect x="106" y="21" width="5" height="3" rx=".5" />
+        <rect x="96" y="28" width="5" height="3" rx=".5" />
+        <rect x="106" y="28" width="5" height="3" rx=".5" />
+      </g>
+    </g>
+    <g v-else-if="topic === 'placementManual'">
+      <rect class="metal" x="22" y="7" width="116" height="46" rx="3" />
+      <path class="placement-axis" d="M42 43h21m-3-3 3 3-3 3M42 43V20m-3 3 3-3 3 3" />
+      <text class="frame-label" x="69" y="43">X</text>
+      <text class="frame-label" x="42" y="15">Y</text>
+      <path class="guide-line placement-reference" d="M77 35V22h13l7 7v6Z" />
+      <g transform="translate(106 31)">
+        <g class="motion placement-manual-board">
+          <path class="pcb" d="M-10-12H3l7 7v17h-20Z" />
+          <circle class="well placement-apertures" cx="-5" cy="-7" r="1.8" />
+          <path class="placement-axis" d="M-5 5h10m-10 3h7" />
+        </g>
+      </g>
+      <path class="dimension dimension-reveal" d="M116 15a10 10 0 0 1 11 10m-3-2 3 2 3-2" />
+      <text class="frame-label" x="126" y="35">90°</text>
+    </g>
+    <g v-else-if="topic === 'placementPhoto'">
+      <!-- The image and matched orthogonal sheet share a distinctive pad cluster. -->
+      <rect class="metal" x="31" y="7" width="28" height="46" rx="4" />
+      <rect class="well" x="35" y="12" width="20" height="34" rx="2" />
+      <path class="placement-axis" d="M42 49h6" />
+      <rect class="pcb placement-outline" x="39" y="20" width="12" height="17" rx="1" />
+      <path class="placement-axis" d="M42 24h6m-6 5h6m-6 4h3" />
+      <path class="stroke" d="M65 30h14m-4-4 4 4-4 4" />
+      <rect class="metal" x="87" y="10" width="44" height="40" rx="3" />
+      <path class="pcb placement-outline motion" style="--start:translate(-4px,2px) rotate(-7deg)" d="M100 19h11l7 7v15h-18Z" />
+      <path class="placement-axis" d="M104 24h6m-6 6h10m-10 5h6" />
+      <path class="stroke placement-photo-corners motion" style="--start:scale(1.24)" d="M88 17v-6h6m30 0h6v6m0 26v6h-6m-30 0h-6v-6" />
+    </g>
+    <g v-else-if="topic === 'placementOrientation'">
+      <!-- Shown in section: the colour stripe stays on the photographed face. -->
+      <path class="stroke orientation-photo-guide" d="M15 23v-6h7m35 0h7v6m0 14v6h-7m-35 0h-7v-6" />
+      <g transform="translate(40 31)">
+        <rect class="metal" x="-21" y="-4.5" width="42" height="9" rx="1.5" />
+        <path class="orientation-face-marker" d="M-15-5h30" />
+        <path class="orientation-sheet-cuts" d="M-8-2v4m8-4v4m8-4v4" />
+      </g>
+      <path class="dimension orientation-flip-arrow" d="M71 33v-3a9 9 0 0 1 18 0v3m-3-3 3 3 3-3" />
+      <g transform="translate(121 31)">
+        <g class="motion orientation-turn">
+          <rect class="metal" x="-21" y="-4.5" width="42" height="9" rx="1.5" />
+          <path class="orientation-sheet-cuts" d="M-8-2v4m8-4v4m8-4v4" />
+          <path class="orientation-face-marker" d="M-15 5h30" />
+        </g>
+      </g>
+    </g>
     <g v-else-if="topic === 'reliefCut'">
       <defs>
         <mask :id="cutoutMaskId" maskUnits="userSpaceOnUse" width="160" height="60" x="0" y="0">
@@ -366,5 +441,27 @@ watch([guide, () => props.active], ([element, active], _, onCleanup) => {
 }
 @keyframes merge-source { 0%, 22% { opacity: 1; } 74%, 100% { opacity: 0; } }
 .guide:not(.is-playing) :is(.motion, .reveal, .dimension-reveal) { animation-play-state: paused; }
+.placement-reference { stroke: var(--text-secondary); stroke-opacity: .58; }
+.placement-axis { stroke: var(--text-secondary); stroke-width: 1.1; }
+.placement-outline { fill-opacity: .66; }
+.placement-peer { fill-opacity: .85; stroke-dasharray: 2 2; }
+.placement-apertures { stroke: var(--pcb-ink); stroke-width: .9; }
+.placement-manual-board { transform-box: view-box; transform-origin: 0 0; animation-name: position-and-turn; }
+.placement-photo-corners { stroke-width: 1.8; }
+@keyframes position-and-turn {
+  0%, 18% { transform: translate(-18px,3px) rotate(-90deg); }
+  44% { transform: translateY(3px) rotate(-90deg); }
+  78%, 100% { transform: none; }
+}
+.orientation-photo-guide { stroke-opacity: .7; }
+.orientation-face-marker { stroke: var(--accent-ink); stroke-width: 2; }
+.orientation-sheet-cuts { stroke: var(--text-tertiary); stroke-width: 1.1; }
+.orientation-flip-arrow { stroke-width: 1.4; }
+.orientation-turn { transform-box: view-box; transform-origin: 0 0; animation-name: orientation-turn; }
+@keyframes orientation-turn {
+  0%, 18% { transform: scaleY(-1); }
+  48% { transform: translateY(-7px) scaleY(.07); }
+  78%, 100% { transform: none; }
+}
 @media (prefers-reduced-motion: reduce) { .motion, .reveal, .dimension-reveal { animation: none; } }
 </style>

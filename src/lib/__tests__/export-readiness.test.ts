@@ -36,37 +36,46 @@ describe('shared sheet export readiness', () => {
     expect(exportReadiness({ ...source, stencilPlacementHasDrafts: true }, true)).toBe('incomplete');
   });
 
+  it('does not fall back to a centred single-pocket export when its photo refers to another size', () => {
+    const source = verifiedSource({ stencilSharedSheet: false, stencilPlacements: { top: null, bottom: null } });
+    expect(exportReadiness(source, true, true)).toBe('photo-size-changed');
+    const manuallyPlaced = verifiedSource({ stencilSharedSheet: false });
+    expect(exportReadiness(manuallyPlaced, true, true)).toBe('ready');
+    expect(exportReadiness(verifiedSource(), true, true)).toBe('photo-size-changed');
+  });
+
   it('ignores the shared sheet toggle when exporting a printable PCB stencil', () => {
     expect(exportReadiness(verifiedSource({ appMode: 'stencil' }), true)).toBe('ready');
   });
 });
 
 describe('jig tray preflight before opening an export transaction', () => {
-  it('returns the failing tray, including inactive-face support failures', async () => {
-    const validate = vi.fn(async (params: Record<string, unknown>) => params.jig_print_side === 'top'
-      ? { valid: true } : { valid: false, error: 'No board support left' });
-    const trays = [
-      { name: 'insert_top' as const, rust: 'pcb_insert', params: { jig_print_side: 'top' } },
-      { name: 'insert_bottom' as const, rust: 'pcb_insert', params: { jig_print_side: 'bottom' } },
+  it('validates both pockets in a single manufacturing request using the same parameters as export', async () => {
+    const validate = vi.fn(async () => ({ valid: false, error: 'No wall between the two PCB pockets' }));
+    const sharedTray = { shared_stencil_tray: true, jig_print_side: 'top',
+      pcb_placement: { x: 0, y: 22, quarter: 0 }, pcb_placement_peer: { x: 0, y: -22, quarter: 2 } };
+    const parts = [
+      { name: 'base' as const, rust: 'base', params: sharedTray },
+      { name: 'insert' as const, rust: 'pcb_insert', params: sharedTray },
+      { name: 'cover' as const, rust: 'top_cover', params: sharedTray },
     ];
-    expect(await firstInvalidJigTray(trays, validate)).toEqual({ part: 'insert_bottom', error: 'No board support left' });
-    expect(validate).toHaveBeenNthCalledWith(1, trays[0].params);
-    expect(validate).toHaveBeenNthCalledWith(2, trays[1].params);
+    expect(await firstInvalidJigTray(parts, validate)).toEqual({ part: 'insert', error: 'No wall between the two PCB pockets' });
+    expect(validate).toHaveBeenCalledOnce();
+    expect(validate).toHaveBeenCalledWith(sharedTray);
   });
 
-  it('allows cancelling a stale validation without queuing work for another face', async () => {
+  it('ignores a validation result if the export snapshot becomes stale', async () => {
     let current = true;
-    const validate = vi.fn(async () => { current = false; return { valid: true }; });
+    const validate = vi.fn(async () => { current = false; return { valid: false, error: 'stale error' }; });
     expect(await firstInvalidJigTray([
-      { name: 'insert_top', rust: 'pcb_insert', params: { jig_print_side: 'top' } },
-      { name: 'insert_bottom', rust: 'pcb_insert', params: { jig_print_side: 'bottom' } },
+      { name: 'insert', rust: 'pcb_insert', params: { shared_stencil_tray: true } },
     ], validate, () => current)).toBeNull();
     expect(validate).toHaveBeenCalledOnce();
   });
 });
 
 describe('component relief requirements for export', () => {
-  it('requires a relief plan when requested, while allowing a bare first face in a shared stencil set', () => {
+  it('requires a relief plan when requested, while allowing an unpopulated underside in either shared tray slot', () => {
     const source = verifiedSource({ componentReliefEnabled: true, componentReliefRegions: { top: [], bottom: [] } });
     expect(jigReliefReady(source.config)).toBe(false);
     source.config.componentReliefRegions.bottom.push({ id: 'opamp', shape: 'rect', x: 0, y: 0, width: 4, height: 2 });

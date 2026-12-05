@@ -3,7 +3,7 @@ import * as THREE from "three";
 import * as padTextures from '../gerber-pad-texture';
 import type { PadPolygon } from '../gerber/pads';
 import { animateJigVisibility, buildJigAssembly, disposeJigAssembly, inheritJigVisibility, setJigExplosion,
-  setJigPartsOpacity, setJigVisibility, setJigReliefInspection, stepJigVisibility, ASSEMBLY_STENCIL_THICKNESS,
+  setJigPartsOpacity, setJigVisibility, setJigReliefInspection, setSharedJigPrintingSide, stepJigVisibility, ASSEMBLY_STENCIL_THICKNESS,
   type AssemblyOptions } from "../jig-assembly";
 
 const options: AssemblyOptions = {
@@ -52,6 +52,80 @@ describe("jig assembly", () => {
       expect(texture.mock.lastCall?.[2].map(p => [p.cx, p.cy])).toEqual([[7, 18], [2, -19]]);
       disposeJigAssembly(bottom);
     } finally { texture.mockRestore(); }
+  });
+  it('attaches both shared slot guides in the active metal sheet orientation', () => {
+    const sharedPositions = {
+      top: { x: 4, y: -20, quarter: 0 as const },
+      bottom: { x: 1, y: -22, quarter: 2 as const, stencilFlipped: true },
+    };
+    const group = buildJigAssembly(fixture(), { ...options, stencilSizeX: 100, stencilSizeY: 100,
+      pcbOutlinePoints: [[-8, -3], [12, -3], [12, 5], [-8, 5]],
+      jigPrintSide: 'top', placement: sharedPositions.top, sharedPositions });
+    try {
+      const front = bounds(group, 'pcb-slot-top'), back = bounds(group, 'pcb-slot-bottom');
+      expect(front.getCenter(new THREE.Vector3()).z).toBeCloseTo(19);
+      expect(back.getCenter(new THREE.Vector3()).z).toBeCloseTo(-21);
+      const start = back.min.y;
+      setJigExplosion(group, 1);
+      expect(bounds(group, 'pcb-slot-bottom').min.y).toBeGreaterThan(start);
+      setJigExplosion(group, 0);
+      expect(bounds(group, 'pcb-slot-bottom').min.y).toBeCloseTo(start);
+    } finally { disposeJigAssembly(group); }
+  });
+
+  it('moves the PCB to the other pocket without replacing the tray, stencil, or slot guides', () => {
+    const sharedPositions = {
+      top: { x: 0, y: 22, quarter: 2 as const, stencilFlipped: true },
+      bottom: { x: 2, y: -21, quarter: 1 as const, stencilFlipped: true },
+    };
+    const group = buildJigAssembly(fixture(), { ...options, stencilSizeX: 100, stencilSizeY: 100,
+      pcbOutlinePoints: [[-25, -12], [25, -12], [25, 12], [-25, 12]], pcbThickness: 1.6,
+      jigPrintSide: 'top', sharedPositions });
+    try {
+      const tray = group.getObjectByName('insert');
+      const sheet = group.getObjectByName('metal-stencil');
+      const guides = group.getObjectByName('pcb-slot-guides')!;
+      const back = guides.getObjectByName('pcb-slot-bottom');
+      const carrier = group.getObjectByName('pcb-placement')!;
+      const board = carrier.getObjectByName('pcb')!;
+      setJigVisibility(group, false, false);
+      setJigExplosion(group, 0.6);
+      const lift = carrier.position.y;
+
+      expect(setSharedJigPrintingSide(group, 'bottom')).toBe(true);
+      expect(group.getObjectByName('insert')).toBe(tray);
+      expect(group.getObjectByName('metal-stencil')).toBe(sheet);
+      expect(guides.getObjectByName('pcb-slot-bottom')).toBe(back);
+      expect(guides.userData.activeSide).toBe('bottom');
+      expect(carrier.position.toArray()).toEqual([2, lift, 21]);
+      expect(carrier.rotation.y).toBeCloseTo(Math.PI / 2);
+      expect(board.rotation.x).toBe(Math.PI);
+      expect(board.position.y).toBe(options.insertHeight);
+      expect(carrier.visible).toBe(false);
+
+      expect(setSharedJigPrintingSide(group, 'top')).toBe(true);
+      expect(carrier.position.toArray()).toEqual([0, lift, -22]);
+      expect(board.rotation.x).toBe(0);
+      expect(board.position.y).toBe(options.insertHeight - 1.6);
+    } finally { disposeJigAssembly(group); }
+  });
+
+  it('keeps a positioned PCB attached to the same visibility and explosion layer', () => {
+    const group = buildJigAssembly(fixture(), { ...options,
+      pcbOutlinePoints: [[-8, -3], [12, -3], [12, 5], [-8, 5]],
+      jigPrintSide: 'top', placement: { x: 4, y: -20, quarter: 1 } });
+    try {
+      const y = bounds(group, 'pcb').max.y;
+      expect(y).toBeCloseTo(options.insertHeight);
+      setJigExplosion(group, 1);
+      expect(bounds(group, 'pcb').max.y).toBeGreaterThan(y);
+      setJigExplosion(group, 0);
+      expect(bounds(group, 'pcb').max.y).toBeCloseTo(y);
+      setJigVisibility(group, false, true);
+      expect(group.getObjectByName('pcb')?.parent?.visible).toBe(false);
+      setJigVisibility(group, true, true);
+      expect(group.getObjectByName('pcb')?.parent?.visible).toBe(true);
+    } finally { disposeJigAssembly(group); }
   });
   it('flips an asymmetric PCB for bottom printing and preserves the common printing plane', () => {
     const group = buildJigAssembly(fixture(), { ...options, insertHeight: 12.8, jigPrintSide: 'bottom', pcbThickness: 1.6,

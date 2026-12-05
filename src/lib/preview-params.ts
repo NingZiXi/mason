@@ -1,9 +1,8 @@
 import { computed, watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { AppConfig } from '../stores/config';
-import { activeReliefRegions } from './component-relief';
-import { placementPreviewKey } from './stencil-placement';
+import { placementGeometryKey } from './stencil-placement';
 import { apertureSnapshot } from './pad-overrides';
-import { buildScadParams, enginePads, modelParamsHash, scadPartHash, type ImportedGeometryKeys } from './model-params';
+import { buildScadParams, enginePads, modelParamsHash, modelReliefGeometry, scadPartHash, type ImportedGeometryKeys } from './model-params';
 
 /** Rendering, preloading and metrics repeatedly check the same geometry while
  * asynchronous work completes. Serialize each reactive snapshot once instead
@@ -37,16 +36,11 @@ export function createPreviewParameterCache(config: () => AppConfig) {
   return { params: () => params.value, hash: () => hash.value, partHash };
 }
 
-/** Track geometry inputs without traversing the imported pad/outline arrays on
- * each slider movement. Relief plans are small and need a value key: editing a
- * different face, or a default already resolved on existing regions, is visual
- * state rather than a change to the current model. */
+/** Both passes count for a shared tray. An unused face in single-slot mode, or
+ * a new default already resolved on existing regions, does not change geometry. */
 function reliefGeometryKey(c: AppConfig): string | null {
-  return c.appMode === 'jig' && c.componentReliefEnabled
-    ? JSON.stringify([c.jigPrintSide, activeReliefRegions(c).map(region => ({
-      ...region, through: region.through === true,
-      depth: region.through ? undefined : region.depth ?? c.componentReliefDepth,
-    }))]) : null;
+  const relief = modelReliefGeometry(c);
+  return relief ? JSON.stringify(relief) : null;
 }
 
 export function previewGeometrySource(c: AppConfig,
@@ -62,7 +56,7 @@ export function previewGeometrySource(c: AppConfig,
     c.platterCornerRadius, c.ejectSlotWidth,
     c.appMode === 'jig' && c.ejectSlotWidth > 0 ? c.ejectHoleDiameter : 0,
     c.cornerScrewD, c.postClearance, c.periScrewD, c.outerCornerRadius, c.stencilLip, c.windowGap,
-    c.pryNotchSides.join(','), c.pryNotchScale, reliefKey, placementPreviewKey(c),
+    c.pryNotchSides.join(','), c.pryNotchScale, reliefKey, placementGeometryKey(c),
     c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius,
     c.stencilFrameShape, c.pocketClearance,
     c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,

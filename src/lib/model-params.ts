@@ -1,7 +1,7 @@
 import type { AppConfig } from "../stores/config";
 import type { PadPolygon } from "./gerber/pads";
-import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, reliefRegionDepth } from './component-relief';
-import { activeBoardPlacement, enginePlacement, peerBoardPlacement, placementPreviewKey } from './stencil-placement';
+import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, reliefRegionDepth, type ComponentReliefRegion } from './component-relief';
+import { activeBoardPlacement, enginePlacement, peerBoardPlacement, placementGeometryKey, sharedStencilTrayPlacements } from './stencil-placement';
 
 // Image polarity applies to the whole pad; part polarity and holes apply inside it.
 export const enginePads = (pads: PadPolygon[]) => pads.map(({ type, polarity, parts, padRole, padRoleSource, apertureOverride, apertureScale }) => ({
@@ -12,10 +12,21 @@ export const enginePads = (pads: PadPolygon[]) => pads.map(({ type, polarity, pa
 
 // A through cut ignores its remembered blind-pocket depth. Normalize missing
 // and explicit false flags so equivalent saved plans share the same mesh.
-const reliefGeometry = (region: import('./component-relief').ComponentReliefRegion, defaultDepth: number) => ({
-  ...region, through: region.through === true,
+const reliefGeometry = (region: ComponentReliefRegion, defaultDepth: number) => ({
+  id: region.id, shape: region.shape, x: region.x, y: region.y, width: region.width, height: region.height,
+  points: region.points, through: region.through === true, overhang: region.overhang === true ? true : undefined,
   depth: region.through ? undefined : reliefRegionDepth(region, defaultDepth),
 });
+
+/** Both sides cut the same tray, so either relief plan can invalidate its mesh. */
+export function modelReliefGeometry(c: AppConfig) {
+  if (c.appMode !== 'jig' || !c.componentReliefEnabled) return null;
+  const normalize = (regions: AppConfig['componentReliefRegions']['top']) =>
+    regions.map(region => reliefGeometry(region, c.componentReliefDepth));
+  return sharedStencilTrayPlacements(c)
+    ? ['shared-tray', normalize(c.componentReliefRegions.top), normalize(c.componentReliefRegions.bottom)]
+    : [c.jigPrintSide, normalize(activeReliefRegions(c))];
+}
 
 // Keep the exact serialized geometry: keys must also match deep-copied export
 // snapshots. JSON never contains an unescaped newline, so fields stay distinct.
@@ -37,9 +48,8 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
       c.appMode === 'jig' && c.ejectSlotWidth > 0 ? c.ejectHoleDiameter : 0,
       c.cornerScrewD, c.postClearance, c.periScrewD, c.outerCornerRadius, c.stencilLip, c.windowGap],
     notch: [c.pryNotchSides, c.pryNotchScale],
-    placement: placementPreviewKey(c),
-    relief: c.appMode === 'jig' && c.componentReliefEnabled
-      ? [c.jigPrintSide, activeReliefRegions(c).map(region => reliefGeometry(region, c.componentReliefDepth))] : null,
+    placement: placementGeometryKey(c),
+    relief: modelReliefGeometry(c),
     stencil: [c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius, c.stencilFrameShape, c.pocketClearance,
       c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,
       c.stencilFilterTestPoints, c.stencilTestPointMaxDia, c.stencilTestPointIsolation,
@@ -48,7 +58,9 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
   keys?.top ?? JSON.stringify(enginePads(c.stencilPadsTop)), keys?.bottom ?? JSON.stringify(enginePads(c.stencilPadsBottom)));
 }
 export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop), bottom = enginePads(c.stencilPadsBottom)) {
-  const placement = c.appMode === 'jig' ? activeBoardPlacement(c) : null;
+  const pair = sharedStencilTrayPlacements(c);
+  const placement = pair?.top ?? (c.appMode === 'jig' ? activeBoardPlacement(c) : null);
+  const peer = pair?.bottom ?? (placement ? peerBoardPlacement(c) : null);
   return {
     pcb_size_x: c.pcbSizeX,
     pcb_size_y: c.pcbSizeY,
@@ -69,10 +81,12 @@ export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop)
     insert_height: effectiveInsertHeight(c),
     component_relief_enabled: c.appMode === 'jig' && c.componentReliefEnabled,
     component_relief_depth: c.componentReliefDepth,
-    component_relief_regions: activeReliefRegions(c),
-    jig_print_side: effectiveJigPrintSide(c),
-    pcb_placement: enginePlacement(placement),
-    pcb_placement_peer: placement ? enginePlacement(peerBoardPlacement(c)) : null,
+    component_relief_regions: pair && c.componentReliefEnabled ? c.componentReliefRegions.top : activeReliefRegions(c),
+    component_relief_regions_peer: pair && c.componentReliefEnabled ? c.componentReliefRegions.bottom : [],
+    jig_print_side: pair ? 'top' as const : effectiveJigPrintSide(c),
+    shared_stencil_tray: !!pair,
+    pcb_placement: enginePlacement(placement, !!pair),
+    pcb_placement_peer: enginePlacement(peer, !!pair),
     platter_height: c.platterHeight,
     stencil_lip: c.stencilLip,
     window_gap: c.windowGap,
@@ -142,14 +156,16 @@ export function scadPartHash(params: ReturnType<typeof buildScadParams>, part: s
     : scalars;
   const geometryParams = part === 'insert' ? { ...scalars,
     eject_hole_diameter: params.eject_slot_width > 0 ? params.eject_hole_diameter : 0,
-    component_relief_regions: params.component_relief_regions.map(region => reliefGeometry(region, params.component_relief_depth)) } : frameScalars;
+    component_relief_regions: params.component_relief_regions.map(region => reliefGeometry(region, params.component_relief_depth)),
+    component_relief_regions_peer: params.component_relief_regions_peer.map(region => reliefGeometry(region, params.component_relief_depth)),
+  } : frameScalars;
   return withGeometry(Object.fromEntries(Object.entries(geometryParams).filter(([key]) => {
     // The default is not model geometry; legacy fallback is resolved above.
     if (key === 'component_relief_depth') return false;
     if (stencil) {
       return key.startsWith("stencil_") || stencilShared.has(key);
     }
-    if (part !== 'insert' && ['component_relief_depth', 'component_relief_regions'].includes(key)) return false;
+    if (part !== 'insert' && ['component_relief_regions', 'component_relief_regions_peer'].includes(key)) return false;
     return (!key.startsWith("stencil_") || ["stencil_size_x", "stencil_size_y", "stencil_lip", "stencil_corner_radius", "stencil_frame_width", "stencil_frame_shape"].includes(key))
       && key !== "pad_shrink" && !unusedJigInputs.has(key);
   })), keys?.outline ?? JSON.stringify(pcb_outline_points),

@@ -56,6 +56,7 @@ from OCP.StlAPI import StlAPI_Writer
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import box as shapely_box
 from shapely.geometry import Point as ShapelyPoint
+from shapely.geometry import LineString as ShapelyLineString
 from shapely.geometry.polygon import orient as shapely_orient
 from shapely.errors import ShapelyError
 from shapely.ops import unary_union as shapely_union
@@ -611,6 +612,13 @@ def _jig_component_params(p):
             normalized["through"] = True
         else:
             normalized.pop("through", None)
+        overhang = region.get("overhang", False)
+        if not isinstance(overhang, bool):
+            raise ValueError("跨板边避空开关必须为布尔值")
+        if overhang and through:
+            raise ValueError("跨板边避空需要保留底板，请使用指定深度")
+        if not overhang:
+            normalized.pop("overhang", None)
         region_depth = region.get("depth", depth)
         if (isinstance(region_depth, bool) or not isinstance(region_depth, (int, float))
                 or not math.isfinite(region_depth) or not 0.5 <= region_depth <= 20):
@@ -720,6 +728,11 @@ def _jig_placed_params(p):
     for its printing side, because the bottom-side copy on a stencil is only
     found under the flipped board, with or without relief pockets.
     """
+    shared_tray = p.get("shared_stencil_tray", False)
+    if not isinstance(shared_tray, bool):
+        raise ValueError("共用托盘开关必须为布尔值")
+    if shared_tray:
+        return _shared_tray_params(p)
     result = _jig_component_params(p)
     placement = _board_placement(p)
     peer = _board_placement(p, "pcb_placement_peer")
@@ -756,6 +769,46 @@ def _jig_placed_params(p):
     result["component_relief_regions"] = regions
     result["pcb_placed"] = True
     return result
+
+
+def _shared_tray_params(p):
+    """Normalize both pockets into one physical coordinate frame, top first."""
+    side = p.get("jig_print_side", "top")
+    if side not in ("top", "bottom"):
+        raise ValueError("刷锡面必须为 top 或 bottom")
+    active = p.get("pcb_placement")
+    peer = p.get("pcb_placement_peer")
+    if _board_placement(p) is None or _board_placement(p, "pcb_placement_peer") is None:
+        raise ValueError("共用托盘需要先设置正反两面的 PCB 位置")
+    active_flip = active.get("stencil_flipped", False)
+    peer_flip = peer.get("stencil_flipped", False)
+    if not isinstance(active_flip, bool) or not isinstance(peer_flip, bool):
+        raise ValueError("钢网翻面开关必须为布尔值")
+    if active_flip != peer_flip:
+        raise ValueError("共用托盘需要正反两面使用钢网的同一朝向")
+
+    active_relief = p.get("component_relief_regions", [])
+    peer_relief = p.get("component_relief_regions_peer", [])
+    if side == "bottom":
+        active, peer = peer, active
+        active_relief, peer_relief = peer_relief, active_relief
+    # Reuse the one-pocket transform and relief/height rules, sharing the
+    # same outline, clearances, and exterior fit for both slots.
+    top = _jig_placed_params(dict(p, shared_stencil_tray=False, jig_print_side="top",
+                                  pcb_placement=active, pcb_placement_peer=peer,
+                                  component_relief_regions=active_relief))
+    bottom = _jig_placed_params(dict(p, shared_stencil_tray=False, jig_print_side="bottom",
+                                     pcb_placement=peer, pcb_placement_peer=active,
+                                     component_relief_regions=peer_relief))
+    top_slot, _ = _pcb_slot_poly(top)
+    bottom_slot, _ = _pcb_slot_poly(bottom)
+    if top_slot.distance(bottom_slot) < SHARED_SLOT_WALL - 1e-6:
+        raise ValueError(f"正反面 PCB 槽重叠或间隔小于 {SHARED_SLOT_WALL:g} mm，请调整定位")
+    # One tray must share a support datum, even when only one face needs deep relief.
+    total_h = max(top["insert_height"], bottom["insert_height"])
+    top["insert_height"] = bottom["insert_height"] = total_h
+    top["_other_tray_pocket"] = bottom
+    return top
 
 
 def _requested_eject_hole_diameter(requested):
@@ -962,7 +1015,7 @@ def _insert_board_holes(p):
     return footprints
 
 
-def _validate_insert_connectivity(p, eject_hole=None, through_relief=None):
+def _validate_insert_connectivity(p, eject_hole=None, through_relief=None, extra_cuts=()):
     """Reject detached tray pieces using only the actual through-cut footprints.
 
     Board cutouts and the eject hole can close a ring without any through
@@ -974,6 +1027,7 @@ def _validate_insert_connectivity(p, eject_hole=None, through_relief=None):
         cuts.append(eject_hole)
     if through_relief is not None:
         cuts.append(through_relief)
+    cuts.extend(extra_cuts)
     if not cuts:
         return
     jig = p["jig_size"]
@@ -993,22 +1047,70 @@ def _validate_insert_connectivity(p, eject_hole=None, through_relief=None):
         raise ValueError("板内孔、顶出孔或贯穿避空区域合围后会切断托盘底板并留下悬空部分，请关闭对应开孔或调整避空区域")
 
 
-def _component_relief_layout(p, eject_hole=None, pry_notches=None):
+def _area_polygons(geometry):
+    """Keep only polygonal area after touching or clipping geometries."""
+    if geometry.geom_type == "Polygon":
+        return [geometry] if not geometry.is_empty else []
+    return [poly for child in getattr(geometry, "geoms", []) for poly in _area_polygons(child)]
+
+
+def _validate_overhang_locating_wall(p, board, slot_poly, overhang, footprint, existing_cuts):
+    """Keep opposing walls and reject newly possible shifts of the seated PCB."""
+    if overhang.difference(slot_poly).area <= 1e-6:
+        return  # The PCB clearance already makes room without cutting a wall.
+    openings = shapely_union(existing_cuts)
+    before, after = [0.0] * 4, [0.0] * 4
+    for slot in _area_polygons(slot_poly):
+        ring = list(slot.exterior.coords)
+        for start, end in zip(ring, ring[1:]):
+            segment = ShapelyLineString([start, end])
+            if segment.length <= 1e-8:
+                continue
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            wall = segment if footprint is None else segment.intersection(footprint)
+            wall = wall.difference(openings)
+            kept = wall.difference(overhang)
+            # Project remaining wall onto each outward direction. The ring's
+            # winding only swaps the opposite directions, which are both tested.
+            for axis, projection in enumerate((dx, -dx, dy, -dy)):
+                if projection > 0:
+                    before[axis] += wall.length / segment.length * projection
+                    after[axis] += kept.length / segment.length * projection
+    if any(kept < min(length, SHARED_SLOT_WALL) - 1e-6 for kept, length in zip(after, before)):
+        raise ValueError("跨板边避空会切掉 PCB 的定位壁，请缩小避空范围")
+    # A rounded corner can project onto both axes without blocking the PCB
+    # from sliding out through a full-width notch. Probe the whole occupied
+    # board just beyond normal fitting clearance; compare against the opening
+    # before this cut so it does not reject an existing tray allowance.
+    original_opening = slot_poly.union(openings).buffer(1e-6)
+    cut_opening = original_opening.union(overhang.buffer(1e-6))
+    distance = max(0.0, p.get("pcb_pocket_clearance", 0)) + 0.1
+    for step in range(8):
+        angle = step * math.pi / 4
+        moved = shapely_translate(board, distance * math.cos(angle), distance * math.sin(angle))
+        if footprint is not None:
+            moved = moved.intersection(footprint)
+        if cut_opening.covers(moved) and not original_opening.covers(moved):
+            raise ValueError("跨板边避空后 PCB 会沿开口滑动，请缩小避空范围")
+
+
+def _component_relief_layout(p, eject_hole=None, pry_notches=None, tray_geometry=None):
     """Union pockets and split their floor depths, retaining PCB support.
 
-    p has already been validated/oriented by _jig_component_params. Clipping to
-    PCB material preserves locating walls and existing board cutouts. Multiple
-    pockets can surround retained support islands without adding another tool.
+    Ordinary pockets are clipped to PCB material. An explicit overhang keeps
+    its complete footprint to make room for a component outside the board.
+    The caller works in the final printing orientation and tray position.
     """
-    regions = p.get("component_relief_regions", [])
-    if not p.get("component_relief_enabled", False) or not regions:
+    regions = p.get("component_relief_regions", []) if p.get("component_relief_enabled", False) else []
+    if not regions and tray_geometry is None:
         return None, []
     outline = p.get("pcb_outline_points", [])
-    board = (ShapelyPolygon(outline) if len(outline) >= 3 else
+    shell = (ShapelyPolygon(outline) if len(outline) >= 3 else
              shapely_box(-p["pcb_size_x"] / 2, -p["pcb_size_y"] / 2,
                          p["pcb_size_x"] / 2, p["pcb_size_y"] / 2))
-    if not board.is_valid:
-        board = board.buffer(0)
+    if not shell.is_valid:
+        shell = shell.buffer(0)
+    board = shell
     holes = []
     for ring in p.get("pcb_outline_holes", []):
         if len(ring) >= 3:
@@ -1019,29 +1121,22 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
     if board.is_empty or board.area < 1e-6:
         raise ValueError("PCB 可承托区域为空")
 
-    def area_polygons(geometry):
-        if geometry.geom_type == "Polygon":
-            return [geometry]
-        return [poly for child in getattr(geometry, "geoms", [])
-                for poly in area_polygons(child)]
-
     pockets = []
+    overhangs = []
     pockets_by_depth = {}
     for region in regions:
-        if region["shape"] == "polygon":
-            pocket = ShapelyPolygon(region["points"])
-        else:
-            x, y = region["x"], region["y"]
-            hx, hy = region["width"] / 2, region["height"] / 2
-            pocket = (ShapelyPoint(x, y).buffer(hx, resolution=24)
-                      if region["shape"] == "circle" else
-                      shapely_box(x - hx, y - hy, x + hx, y + hy))
-        # A box tangent to another arm of a concave board can produce a
-        # GeometryCollection containing both a polygon and isolated lines.
-        # Keep its polygonal material so the extrusion cannot silently vanish.
-        pocket = shapely_union(area_polygons(pocket.intersection(board)))
+        complete = _component_relief_region_polygon(region)
+        # A concave board can leave isolated lines when a box touches one of
+        # its arms. Keep only polygonal area for the ordinary cut and check
+        # that every region still overlaps actual PCB material.
+        pocket = shapely_union(_area_polygons(complete.intersection(board)))
         if pocket.is_empty or pocket.area < 1e-6:
             raise ValueError("避空区域必须与 PCB 的实体区域相交")
+        if region.get("overhang", False):
+            if complete.difference(shell).area <= 1e-6:
+                raise ValueError("跨板边避空需要同时覆盖 PCB 板内和外轮廓之外")
+            pocket = complete
+            overhangs.append(pocket)
         pockets.append(pocket)
         depth = None if region.get("through", False) else region.get("depth", p["component_relief_depth"])
         pockets_by_depth.setdefault(depth, []).append(pocket)
@@ -1051,8 +1146,22 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
         raise ValueError("避空区域覆盖了整块 PCB，请保留无元件区域承托板子")
     # Rounded corners and top bevels can remove the last nominal board-edge
     # support. Count only the platter material reaching the actual PCB datum.
-    support_params = dict(p)
-    slot_poly, platter_poly, _, _ = get_polys(support_params)
+    if tray_geometry is None:
+        support_params = dict(p)
+        slot_poly, platter_poly, window_poly, _ = get_polys(support_params)
+    else:
+        support_params = p
+        slot_poly, platter_poly, window_poly = tray_geometry
+    overhang = shapely_union(overhangs) if overhangs else None
+    if overhang is not None:
+        # Use the narrow part of the actual B window, not its bevel or bbox.
+        if not window_poly.buffer(1e-6).covers(overhang):
+            raise ValueError("跨板边避空超出了 B 面底座窗口，请调整避空范围、PCB 位置或凸台宽度")
+        jig = p["jig_size"]
+        r_post = p.get("corner_screw_d", 5.0) / 2 + 2.0
+        if any(overhang.distance(ShapelyPoint(x, y)) < r_post - 1e-6
+               for x, y in corner_screw_positions(window_poly, jig, support_params)):
+            raise ValueError("跨板边避空碰到了托盘定位柱，请调整避空范围或 PCB 位置")
     support_footprint = _insert_support_footprint(support_params, platter_poly)
     if support_footprint is not None:
         support = support.intersection(support_footprint)
@@ -1061,8 +1170,9 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
     # A retained island must also survive existing through cuts. Relief pockets
     # may connect to the eject hole, but their combination cannot erase all of
     # the bare-board support surface. Match the cutout clearance used below.
-    if holes:
-        support = support.difference(shapely_union(_insert_board_holes(p)))
+    board_holes = _insert_board_holes(p) if holes else []
+    if board_holes:
+        support = support.difference(shapely_union(board_holes))
     if eject_hole is not None:
         support = support.difference(eject_hole)
     if pry_notches is None:
@@ -1073,6 +1183,15 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
         support = support.difference(shapely_union(notch_polys))
     if support.area < max(1e-4, board.area * 1e-5):
         raise ValueError("避空区域与顶出孔、板内孔或取放缺口合并后没有可承托区域，请缩小避空区域或关闭对应开孔")
+    if overhang is not None:
+        if support.buffer(-SHARED_SLOT_WALL / 2 + 1e-6).is_empty:
+            raise ValueError(f"跨板边避空后承托太窄，请保留至少 {SHARED_SLOT_WALL:g} mm 宽的承托区域")
+        existing_wall_cuts = list(board_holes)
+        if notch_floor <= support_z + 1e-6:
+            existing_wall_cuts.extend(notch_polys)
+        if eject_hole is not None:
+            existing_wall_cuts.append(eject_hole)
+        _validate_overhang_locating_wall(p, board, slot_poly, overhang, support_footprint, existing_wall_cuts)
     through_footprint = pockets_by_depth.get(None)
     if through_footprint:
         _validate_insert_connectivity(p, eject_hole, shapely_union(through_footprint))
@@ -1086,16 +1205,86 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None):
     for depth in order:
         footprint = shapely_union(pockets_by_depth[depth])
         exposed = footprint if covered is None else footprint.difference(covered)
-        exposed = shapely_union(area_polygons(exposed))
+        exposed = shapely_union(_area_polygons(exposed))
         if not exposed.is_empty and exposed.area >= 1e-6:
             layers.append((depth, exposed))
         covered = footprint if covered is None else covered.union(footprint)
-    return relief, layers
+    return (relief if pockets else None), layers
 
 
 def _component_relief_geometry(p, eject_hole=None, pry_notches=None):
     """The complete footprint used by support checks, independent of depths."""
     return _component_relief_layout(p, eject_hole, pry_notches)[0]
+
+
+def _has_overhang(p):
+    return p.get("component_relief_enabled", False) and any(
+        region.get("overhang", False) for region in p.get("component_relief_regions", ()))
+
+
+def _tray_pocket_layouts(p, slot_poly, platter_poly, window_poly):
+    """The exact pocket cut footprints shared by preflight and CAD."""
+    other = p.get("_other_tray_pocket")
+    eject_d = p.get("eject_hole_diameter", 0)
+    eject_w = p.get("eject_slot_width", 22.0)
+    if other is None:
+        eject = _eject_hole_geometry(slot_poly, eject_w, eject_d)
+        notches = _insert_pry_notches(p, slot_poly, platter_poly)
+        _validate_insert_connectivity(p, eject)
+        # Preserve the unplaced/disabled case: there is no relief support check
+        # to add to the existing tray checks until a relief plan is in use.
+        layers = []
+        if p.get("component_relief_enabled", False) and p.get("component_relief_regions"):
+            _, layers = _component_relief_layout(p, eject, notches,
+                                                 tray_geometry=(slot_poly, platter_poly, window_poly))
+        return [(slot_poly, _insert_board_holes(p), eject, notches, layers, _has_overhang(p))]
+
+    other_slot, _ = _pcb_slot_poly(other)
+    cuts = []
+    for pocket, slot, neighbour in ((p, slot_poly, other_slot), (other, other_slot, slot_poly)):
+        pocket = dict(pocket, platter_margin=p["platter_margin"],
+                      _compact_stencil_frame=p.get("_compact_stencil_frame", False))
+        eject = _eject_hole_geometry(slot, eject_w, eject_d)
+        notch_floor, notches = _insert_pry_notches(pocket, slot, platter_poly)
+        neighbour_guard = neighbour.buffer(SHARED_SLOT_WALL, join_style=2)
+        # Keep a locating wall regardless of which side's notch is generated.
+        notches = [notch for notch in notches if not notch.intersects(neighbour_guard)]
+        board_holes = _insert_board_holes(pocket)
+        if any(hole.intersects(neighbour_guard) for hole in board_holes):
+            raise ValueError("板内孔穿入另一面的 PCB 槽或定位壁，请调整两个槽的位置")
+        cuts.append((pocket, slot, board_holes, eject, notch_floor, notches))
+
+    # Even short notches that individually miss the other slot can meet each
+    # other. Suppress both inward cuts in that case, preserving the bridge.
+    opposing = [{i for i, notch in enumerate(cuts[face][-1])
+                 if any(notch.distance(peer) < SHARED_SLOT_WALL - 1e-6 for peer in cuts[1 - face][-1])}
+                for face in range(2)]
+    layouts = []
+    through_cuts = []
+    extensions = []
+    for face, (pocket, slot, holes, eject, notch_floor, notches) in enumerate(cuts):
+        notches = notch_floor, [n for i, n in enumerate(notches) if i not in opposing[face]]
+        relief, layers = _component_relief_layout(pocket, eject, notches,
+                                                 tray_geometry=(slot, platter_poly, window_poly))
+        overhang = _has_overhang(pocket)
+        layouts.append((slot, holes, eject, notches, layers, overhang))
+        extensions.append(relief.difference(slot) if overhang else None)
+        through_cuts.extend(holes)
+        if eject is not None:
+            through_cuts.append(eject)
+        through_cuts.extend(footprint for depth, footprint in layers if depth is None)
+    for face, extension in enumerate(extensions):
+        if extension is None or extension.is_empty:
+            continue
+        neighbour, holes, _, (_, notches), _, _ = layouts[1 - face]
+        peer_extension = extensions[1 - face]
+        protected = [neighbour, *holes, *notches]
+        if peer_extension is not None and not peer_extension.is_empty:
+            protected.append(peer_extension)
+        if any(extension.distance(shape) < SHARED_SLOT_WALL - 1e-6 for shape in protected):
+            raise ValueError("跨板边避空离另一面的 PCB 槽、避空或取放缺口太近，请保留两槽之间的定位壁")
+    _validate_insert_connectivity(p, extra_cuts=through_cuts)
+    return layouts
 
 
 def validate_component_relief(p):
@@ -1107,21 +1296,15 @@ def validate_component_relief(p):
     try:
         _requested_eject_hole_diameter(p.get("eject_hole_diameter", 0))
         normalized = dict(_jig_placed_params(p))
-        slot_poly, platter_poly, _, _ = get_polys(normalized)
-        eject = _eject_hole_geometry(slot_poly, normalized.get("eject_slot_width", 22.0),
-                                     normalized.get("eject_hole_diameter", 0))
-        _validate_insert_connectivity(normalized, eject)
-        if (normalized.get("component_relief_enabled", False)
-                and normalized.get("component_relief_regions", [])):
-            _component_relief_geometry(normalized, eject,
-                                       _insert_pry_notches(normalized, slot_poly, platter_poly))
+        slot_poly, platter_poly, window_poly, _ = get_polys(normalized)
+        _tray_pocket_layouts(normalized, slot_poly, platter_poly, window_poly)
         return {"valid": True}
     except ValueError as error:
         return {"valid": False, "error": str(error)}
 
 
 def _component_relief_region_polygon(region):
-    """Exact 2D footprint in the caller's canonical coordinate system."""
+    """Exact 2D footprint in the input region's coordinate system."""
     if region["shape"] == "polygon":
         return ShapelyPolygon(region["points"])
     x, y = region["x"], region["y"]
@@ -1129,6 +1312,10 @@ def _component_relief_region_polygon(region):
     return (ShapelyPoint(x, y).buffer(hx, resolution=24)
             if region["shape"] == "circle" else
             shapely_box(x - hx, y - hy, x + hx, y + hy))
+
+
+def _relief_cut_key(region):
+    return (region.get("through", False), region.get("overhang", False), region["depth"])
 
 
 def _merge_selected_relief_boxes(entries, original):
@@ -1142,8 +1329,7 @@ def _merge_selected_relief_boxes(entries, original):
     groups = {}
     for entry in entries:
         region = entry["region"]
-        key = (region.get("through", False), region["depth"])
-        groups.setdefault(key, []).append(entry)
+        groups.setdefault(_relief_cut_key(region), []).append(entry)
     merged = []
     for group in groups.values():
         if len(group) == 1:
@@ -1157,8 +1343,9 @@ def _merge_selected_relief_boxes(entries, original):
         region = dict(id=first["region"]["id"], shape="rect", x=(minx + maxx) / 2,
                       y=(miny + maxy) / 2, width=maxx - minx, height=maxy - miny,
                       depth=first["region"]["depth"])
-        if first["region"].get("through", False):
-            region["through"] = True
+        for flag in ("through", "overhang"):
+            if first["region"].get(flag, False):
+                region[flag] = True
         merged.append({"order": first["order"], "region": region})
     return merged
 
@@ -1203,8 +1390,9 @@ def _merge_relief_group(entries, gap, protected_islands):
                   x=(minx + maxx) / 2, y=(miny + maxy) / 2,
                   width=maxx - minx, height=maxy - miny,
                   points=points, depth=entries[0]["region"]["depth"])
-    if entries[0]["region"].get("through", False):
-        region["through"] = True
+    for flag in ("through", "overhang"):
+        if entries[0]["region"].get(flag, False):
+            region[flag] = True
     return {"region": region, "geometry": merged, "unchanged": False,
             "order": min(entry["order"] for entry in entries),
             "lineage": frozenset().union(*(entry["lineage"] for entry in entries))}
@@ -1326,10 +1514,9 @@ def merge_component_relief(p, gap=1.0, selected_ids=None):
                 remaining.remove(start)
                 group = [start]
                 for index in group:
-                    cut_key = lambda entry: (
-                        entry["region"].get("through", False), entry["region"]["depth"])
+                    cut_key = _relief_cut_key(entries[index]["region"])
                     neighbours = [other for other in sorted(remaining)
-                                  if cut_key(entries[index]) == cut_key(entries[other])
+                                  if cut_key == _relief_cut_key(entries[other]["region"])
                                   and entries[index]["geometry"].distance(entries[other]["geometry"]) <= gap + 1e-9]
                     remaining.difference_update(neighbours)
                     group.extend(neighbours)
@@ -1372,14 +1559,10 @@ def build_insert(p):
     plate_h = total_h - platter_h
     pcb_t = p["pcb_thickness"]
     r_out = p.get("outer_corner_radius", 5.0)
-    eject_w = p.get("eject_slot_width", 22.0)
     corner_d = p.get("corner_screw_d", 5.0)
 
-    slot_poly, platter_poly, window_poly, is_shaped = get_polys(p)
-    eject_hole = _eject_hole_geometry(slot_poly, eject_w, p.get("eject_hole_diameter", 0))
-    pry_notches = _insert_pry_notches(p, slot_poly, platter_poly)
-    _validate_insert_connectivity(p, eject_hole)
-    relief, relief_layers = _component_relief_layout(p, eject_hole, pry_notches)
+    slot_poly, platter_poly, window_poly, _ = get_polys(p)
+    pockets = _tray_pocket_layouts(p, slot_poly, platter_poly, window_poly)
 
     # 1. 底板(z: 0..plate_h)
     plate = rounded_square_solid(jig, plate_h, r_out)
@@ -1392,58 +1575,60 @@ def build_insert(p):
     platter = platter.moved(bd.Location((0, 0, plate_h)))
     part = plate + platter
 
-    # 3. PCB 槽:凸台顶面往下 pcb_t(PCB 与凸台顶齐平)
-    slot = poly_solid(slot_poly.exterior.coords, pcb_t + 0.05)
-    slot = slot.moved(bd.Location((0, 0, total_h - pcb_t)))
-    part = part - slot
+    for slot_poly, board_holes, eject_hole, pry_notches, relief_layers, overhang in pockets:
+        # 3. PCB 槽:凸台顶面往下 pcb_t(PCB 与凸台顶齐平)
+        slot = poly_solid(slot_poly.exterior.coords, pcb_t + 0.05)
+        slot = slot.moved(bd.Location((0, 0, total_h - pcb_t)))
+        part = part - slot
 
-    # Keep the PCB datum at total_h - pcb_t and only remove material below it.
-    # Blind pockets retain at least 1.2 mm; explicit through regions open the
-    # full tray thickness and have already been removed from blind XY tools.
-    if relief is not None:
-        tools = []
-        for depth, footprint in relief_layers:
-            floor_z = -0.1 if depth is None else total_h - pcb_t - depth
-            cut_height = total_h + 0.2 if depth is None else depth + 0.05
-            tools.extend(_ocp_prisms([footprint], floor_z, cut_height))
-        # These pockets meet an existing slot and can cross its side boundaries;
-        # unlike the coplanar stencil apertures they are not a GlueShift case.
-        builder = BRep_Builder()
-        comp = TopoDS_Compound()
-        builder.MakeCompound(comp)
-        for tool in tools:
-            builder.Add(comp, tool)
-        part = part - bd.Compound(comp)
+        # Blind floors are measured from the PCB datum and keep at least
+        # 1.2 mm of tray. Raise the tools for an overhang to the tray top so
+        # the part can be lowered through the locating wall. Over the board,
+        # that extra tool height is already inside the open PCB slot.
+        if relief_layers:
+            tools = []
+            for depth, footprint in relief_layers:
+                floor_z = -0.1 if depth is None else total_h - pcb_t - depth
+                cut_height = total_h + 0.2 if depth is None else depth + 0.05 + (pcb_t if overhang else 0)
+                tools.extend(_ocp_prisms([footprint], floor_z, cut_height))
+            # These pockets meet an existing slot and can cross its side boundaries;
+            # unlike the coplanar stencil apertures they are not a GlueShift case.
+            builder = BRep_Builder()
+            comp = TopoDS_Compound()
+            builder.MakeCompound(comp)
+            for tool in tools:
+                builder.Add(comp, tool)
+            part = part - bd.Compound(comp)
 
-    # 4. 板内孔挖穿(从凸台顶到托盘底)
-    for hp in _insert_board_holes(p):
-        solid = poly_solid(hp.exterior.coords, total_h + 0.2)
-        if solid is not None:
-            part = part - solid.moved(bd.Location((0, 0, -0.1)))
-
-    # 5. 底部圆形顶出孔:托盘底面 → PCB 槽底的竖直圆孔(从下方把 PCB 顶出)。
-    #    新参数 eject_hole_diameter > 0 时使用手动孔径，并按短边留出 2mm 余量;
-    #    省略或 0 时保持原来的自动直径(各种边界条件):
-    #      d = 槽最小边 × 0.35,封顶 30mm(大板无需更大)
-    #      d < 12mm(指尖下限)时:槽最小边 ≥ 26mm 仍开 12mm 最小圆,否则取消
-    #      (板实在太小 → 槽底承托不足,不开孔,取板走取放缺口)
-    #    footprint 与槽形状求交:圆越界部分自动裁掉,凸台/端墙完全不动
-    if eject_hole is not None:
-        ch_polys = (
-            list(eject_hole.geoms) if eject_hole.geom_type == "MultiPolygon"
-            else [eject_hole]
-        )
-        for fp in ch_polys:
-            solid = poly_solid(fp.exterior.coords, total_h - pcb_t + 0.1)
+        # 4. 板内孔挖穿(从凸台顶到托盘底)
+        for hp in board_holes:
+            solid = poly_solid(hp.exterior.coords, total_h + 0.2)
             if solid is not None:
-                part = part - solid
+                part = part - solid.moved(bd.Location((0, 0, -0.1)))
 
-    # 5.5 The same rounded takeout-notch footprints were used by preflight.
-    floor_n, notch_polys = pry_notches
-    for notch_poly in notch_polys:
-        solid = poly_solid(notch_poly.exterior.coords, total_h - floor_n)
-        if solid is not None:
-            part = part - solid.moved(bd.Location((0, 0, floor_n)))
+        # 5. 底部圆形顶出孔:托盘底面 → PCB 槽底的竖直圆孔(从下方把 PCB 顶出)。
+        #    新参数 eject_hole_diameter > 0 时使用手动孔径，并按短边留出 2mm 余量;
+        #    省略或 0 时保持原来的自动直径(各种边界条件):
+        #      d = 槽最小边 × 0.35,封顶 30mm(大板无需更大)
+        #      d < 12mm(指尖下限)时:槽最小边 ≥ 26mm 仍开 12mm 最小圆,否则取消
+        #      (板实在太小 → 槽底承托不足,不开孔,取板走取放缺口)
+        #    footprint 与槽形状求交:圆越界部分自动裁掉,凸台/端墙完全不动
+        if eject_hole is not None:
+            ch_polys = (
+                list(eject_hole.geoms) if eject_hole.geom_type == "MultiPolygon"
+                else [eject_hole]
+            )
+            for fp in ch_polys:
+                solid = poly_solid(fp.exterior.coords, total_h - pcb_t + 0.1)
+                if solid is not None:
+                    part = part - solid
+
+        # 5.5 The same rounded takeout-notch footprints were used by preflight.
+        floor_n, notch_polys = pry_notches
+        for notch_poly in notch_polys:
+            solid = poly_solid(notch_poly.exterior.coords, total_h - floor_n)
+            if solid is not None:
+                part = part - solid.moved(bd.Location((0, 0, floor_n)))
 
     # 6. 4 角定位柱(与托盘一体,空心管结构,免螺丝):
     #    外 Ø9 / 内 Ø5(壁厚 2mm),贯穿托盘全高并向上伸出 cover_h,
@@ -1461,6 +1646,10 @@ def build_insert(p):
         bore = Cylinder(r_bore, post_h + 0.2)
         part = part - bore.moved(bd.Location((x, y, post_h / 2)))
 
+    shared = p.get("_other_tray_pocket") is not None
+    if (shared or _has_overhang(p)) and (len(part.solids()) != 1 or not part.is_valid):
+        label = "双槽托盘" if shared else "托盘"
+        raise ValueError(f"{label}没有形成完整实体，请调整 PCB 位置、避空、顶出孔或取放缺口")
     return part
 
 

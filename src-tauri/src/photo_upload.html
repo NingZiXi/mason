@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="__MASON_LANG__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Mason</title>
+<style nonce="__MASON_NONCE__">
+:root {
+  color-scheme: light dark;
+  --page: #f1f4f2;
+  --card: #ffffff;
+  --well: #edf3ef;
+  --line: #d8e2db;
+  --ink: #20342a;
+  --muted: #4c6155;
+  --brand: #317255;
+  --on-brand: #ffffff;
+  --brand-hover: #275e45;
+  --error: #9d3229;
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--page);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #1b201d;
+    --card: #242c27;
+    --well: #212b25;
+    --line: #405046;
+    --ink: #eef5f0;
+    --muted: #b2c5b8;
+    --brand: #a1d1b6;
+    --on-brand: #123725;
+    --brand-hover: #b6ddc6;
+    --error: #ffb1a7;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+main { max-width: 31rem; margin: 0 auto; }
+header { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; margin: 0 0 14px; font-size: .98rem; font-weight: 680; }
+header svg { width: 25px; height: 25px; color: var(--brand); }
+section { display: grid; gap: 16px; padding: clamp(17px, 5vw, 26px); border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
+h1 { margin: 0; font-size: clamp(1.43rem, 5vw, 1.68rem); line-height: 1.19; letter-spacing: -.025em; text-wrap: balance; }
+p, figure { margin: 0; }
+.intro { display: grid; gap: 8px; }
+.intro p, footer { color: var(--muted); font-size: .875rem; }
+.finder { display: grid; justify-items: center; place-content: center; min-height: 132px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--well); }
+.finder svg { width: min(100%, 208px); height: 118px; color: var(--brand); }
+.finder img { display: block; max-width: 100%; max-height: 36dvh; object-fit: contain; image-orientation: from-image; }
+.pickers, .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pickers button { flex: 1 1 9rem; }
+.actions .send { flex: 1 1 10rem; }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; font-size: .875rem; font-weight: 620; text-align: center; cursor: pointer; transition: background .15s ease; }
+button svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+button:hover:not(:disabled) { background: var(--well); }
+button:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+button:disabled { cursor: default; }
+.send { border-color: var(--brand); background: var(--brand); color: var(--on-brand); }
+.send:hover:not(:disabled) { background: var(--brand-hover); }
+.send:disabled { background: var(--well); border-color: var(--line); color: var(--muted); }
+.status { font-size: .875rem; color: var(--muted); }
+.status:empty { display: none; }
+.status[data-tone="success"] { color: var(--brand); font-weight: 620; }
+.status[data-tone="error"] { color: var(--error); }
+progress { display: block; width: 100%; height: 7px; accent-color: var(--brand); }
+footer { margin-top: 14px; padding: 0 2px; }
+.no-script { margin-top: 12px; color: var(--error); }
+@media (prefers-reduced-motion: reduce) { button { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 14h36v12H26v12h24v12H14" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14" cy="14" r="5" fill="currentColor"/><circle cx="14" cy="50" r="5" fill="#e07a3c"/></svg>
+    <span>Mason</span>
+  </header>
+  <section aria-labelledby="heading">
+    <div class="intro">
+      <h1 id="heading" data-copy="heading">Send a stencil photo</h1>
+      <p data-copy="guidance">Lay the stencil on white paper. Shoot from directly above and keep all four corners in frame.</p>
+    </div>
+    <figure id="guide" class="finder" aria-hidden="true">
+      <svg viewBox="0 0 200 114" fill="none" aria-hidden="true">
+        <rect x="53" y="19" width="94" height="76" rx="8" fill="var(--card)" stroke="var(--line)"/>
+        <path d="M77 29H66v11m57-11h11v11M66 74v11h11m57-11v11h-11" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <g fill="currentColor" opacity=".75"><rect x="82" y="42" width="6" height="10" rx="1"/><rect x="91" y="42" width="6" height="10" rx="1"/><rect x="100" y="42" width="6" height="10" rx="1"/><rect x="109" y="42" width="9" height="10" rx="1"/><rect x="82" y="62" width="9" height="8" rx="1"/><rect x="94" y="62" width="6" height="8" rx="1"/><rect x="103" y="62" width="6" height="8" rx="1"/><rect x="112" y="62" width="6" height="8" rx="1"/></g>
+      </svg>
+    </figure>
+    <figure id="previewFrame" class="finder" hidden><img id="preview" alt="Selected stencil photo"></figure>
+    <div id="pickers" class="pickers" hidden>
+      <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+      <input id="gallery" type="file" accept="image/*,.heic,.heif" hidden>
+      <button id="takeButton" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.25 6.25h3l1.5-2.5h6.5l1.5 2.5h3v9.5H2.25z"/><circle cx="10" cy="10.85" r="2.85"/></svg>
+        <span data-copy="take">Take photo</span>
+      </button>
+      <button id="chooseButton" type="button">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.75" y="3.75" width="14.5" height="12.5" rx="1.5"/><path d="m3 13 4.2-4 3 3 2.25-2.15L17 14"/><circle cx="13.6" cy="7.25" r=".6"/></svg>
+        <span data-copy="choose">Choose photo</span>
+      </button>
+    </div>
+    <div id="actions" class="actions" hidden>
+      <button id="send" class="send" type="button" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12m0 0-4.25-4.25M16 10l-4.25 4.25"/></svg>
+        <span id="sendLabel" data-copy="send">Send to Mason</span>
+      </button>
+      <button id="cancel" type="button" data-copy="cancel" hidden>Cancel upload</button>
+    </div>
+    <progress id="progress" max="100" aria-label="Upload progress" hidden></progress>
+    <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
+  </section>
+  <footer data-copy="footer">Keep this phone and your computer on the same Wi-Fi. The photo goes directly to Mason.</footer>
+  <noscript><p class="no-script">JavaScript is required to send a photo.</p></noscript>
+</main>
+<script nonce="__MASON_NONCE__">
+(() => {
+  'use strict';
+  const strings = {
+    en: {
+      heading: 'Send a stencil photo', guidance: 'Lay the stencil on white paper. Shoot from directly above and keep all four corners in frame.',
+      take: 'Take photo', choose: 'Choose from gallery', send: 'Send to Mason', retry: 'Try again', cancel: 'Cancel upload',
+      footer: 'Keep this phone and your computer on the same Wi-Fi. The photo goes directly to Mason.', preview: 'Selected stencil photo',
+      progress: 'Upload progress', preparing: 'Preparing photo…', ready: 'Photo ready to send.', sending: 'Sending photo…', waiting: 'Waiting for Mason to confirm…',
+      sent: 'Photo sent. Return to Mason on your computer.', stopped: 'Upload canceled. You can send the photo again.',
+      expired: 'This link has expired or was already used. Scan a new code in Mason.',
+      tooLarge: 'This photo is too large. Choose an image under 20 MB.',
+      unsupported: 'This photo could not be opened. Choose a JPEG, PNG, or WebP photo.',
+      connection: 'Could not reach Mason. Check Wi-Fi and try again. If it still fails, scan a new code on your computer.',
+      failed: 'Mason could not receive this photo. Try again or choose another photo.',
+    },
+    zh: {
+      heading: '把钢网照片发给电脑', guidance: '把钢网平放在白纸上，从正上方拍摄，四个角都要入镜。',
+      take: '拍照', choose: '从相册选择', send: '发送到 Mason', retry: '重试', cancel: '取消上传',
+      footer: '手机和电脑需连接同一个 Wi-Fi，照片会直接发送到电脑上的 Mason。', preview: '已选中的钢网照片',
+      progress: '上传进度', preparing: '正在准备照片…', ready: '照片已选好，可以发送。', sending: '正在发送照片…', waiting: '等待 Mason 确认接收…',
+      sent: '照片已发送，请回到电脑上的 Mason。', stopped: '已取消上传，可以重新发送。',
+      expired: '链接已过期或已使用，请在电脑上的 Mason 生成新二维码后重新扫码。',
+      tooLarge: '照片太大，请选择小于 20 MB 的图片。', unsupported: '无法打开这张照片，请选择 JPG、PNG 或 WebP 图片。',
+      connection: '连不上电脑上的 Mason。请检查 Wi-Fi 并重试；仍不成功时，请在电脑上生成新的二维码。',
+      failed: 'Mason 未能接收这张照片，请重试或换一张照片。',
+    },
+    ja: {
+      heading: 'ステンシルの写真を送る', guidance: 'ステンシルを白い紙の上に置き、真上から四隅が入るように撮影してください。',
+      take: '写真を撮る', choose: 'アルバムから選ぶ', send: 'Mason に送信', retry: '再試行', cancel: '送信を中止',
+      footer: 'スマートフォンとパソコンを同じ Wi-Fi に接続してください。写真はパソコンの Mason に直接送信されます。',
+      preview: '選択したステンシルの写真', progress: '送信の進行状況', preparing: '写真を準備しています…', ready: '写真を送信できます。',
+      sending: '写真を送信しています…', waiting: 'Mason の受信確認を待っています…', sent: '写真を送信しました。パソコンの Mason に戻ってください。',
+      stopped: '送信を中止しました。もう一度送信できます。', expired: 'リンクの期限が切れているか、すでに使用されています。Mason で新しいコードを読み取ってください。',
+      tooLarge: '写真の容量が大きすぎます。20 MB 未満の画像を選んでください。', unsupported: '写真を開けませんでした。JPEG、PNG、WebP の画像を選んでください。',
+      connection: 'Mason に接続できませんでした。Wi-Fi を確認して再試行してください。接続できない場合は、パソコンで新しいコードを表示してください。',
+      failed: 'Mason が写真を受信できませんでした。再試行するか、別の写真を選んでください。',
+    },
+    ko: {
+      heading: '스텐실 사진 보내기', guidance: '스텐실을 흰 종이 위에 놓고 네 모서리가 모두 보이도록 위에서 바로 촬영하세요.',
+      take: '사진 촬영', choose: '앨범에서 선택', send: 'Mason으로 보내기', retry: '다시 시도', cancel: '업로드 취소',
+      footer: '휴대전화와 컴퓨터를 같은 Wi-Fi에 연결하세요. 사진은 컴퓨터의 Mason으로 바로 전송됩니다.',
+      preview: '선택한 스텐실 사진', progress: '업로드 진행률', preparing: '사진 준비 중…', ready: '사진을 보낼 수 있습니다.',
+      sending: '사진 전송 중…', waiting: 'Mason의 수신 확인을 기다리는 중…', sent: '사진을 보냈습니다. 컴퓨터의 Mason으로 돌아가세요.',
+      stopped: '업로드를 취소했습니다. 사진을 다시 보낼 수 있습니다.', expired: '링크가 만료되었거나 이미 사용되었습니다. Mason에서 새 코드를 스캔하세요.',
+      tooLarge: '사진이 너무 큽니다. 20 MB 미만의 이미지를 선택하세요.', unsupported: '사진을 열 수 없습니다. JPEG, PNG 또는 WebP 이미지를 선택하세요.',
+      connection: 'Mason에 연결하지 못했습니다. Wi-Fi를 확인하고 다시 시도하세요. 계속 실패하면 컴퓨터에서 새 코드를 만드세요.',
+      failed: 'Mason이 이 사진을 받지 못했습니다. 다시 시도하거나 다른 사진을 선택하세요.',
+    },
+  };
+  const lang = document.documentElement.lang.toLowerCase().split('-')[0];
+  const copy = strings[lang] ?? strings.en;
+  document.title = `${copy.heading} · Mason`;
+  document.querySelectorAll('[data-copy]').forEach(el => { el.textContent = copy[el.dataset.copy]; });
+  const get = id => document.getElementById(id);
+  const status = get('status'), preview = get('preview'), guide = get('guide'), previewFrame = get('previewFrame');
+  const progress = get('progress'), send = get('send'), sendLabel = get('sendLabel'), cancel = get('cancel');
+  const camera = get('camera'), gallery = get('gallery'), takeButton = get('takeButton'), chooseButton = get('chooseButton');
+  const pickers = get('pickers'), actions = get('actions');
+  const maxBytes = 20 * 1024 * 1024;
+  const maxCanvasSide = 4096, minResizeSide = 3000;
+  const route = location.pathname; // The only destination is this one-time link.
+  const validRoute = /^\/photo\/[A-Za-z0-9_-]+$/.test(route);
+  let photo = null, objectUrl = '', pendingUrl = '', preparing = false, terminal = false, retry = false;
+  let selection = 0, activeRequest = null;
+
+  preview.alt = copy.preview;
+  progress.setAttribute('aria-label', copy.progress);
+  pickers.hidden = false;
+  actions.hidden = false;
+  function announce(key, tone = '') {
+    status.textContent = copy[key] ?? '';
+    if (tone) status.setAttribute('data-tone', tone);
+    else status.removeAttribute('data-tone');
+  }
+  function syncControls() {
+    const uploading = activeRequest !== null;
+    takeButton.disabled = chooseButton.disabled = camera.disabled = gallery.disabled = terminal || preparing || uploading;
+    send.disabled = !photo || terminal || preparing || uploading;
+    cancel.hidden = !uploading;
+    progress.hidden = !uploading;
+    sendLabel.textContent = copy[uploading ? 'sending' : retry ? 'retry' : 'send'];
+  }
+  function revoke(url) { if (url) URL.revokeObjectURL(url); }
+  function clearPreview() {
+    preview.removeAttribute('src');
+    revoke(objectUrl);
+    objectUrl = '';
+    previewFrame.hidden = true;
+    guide.hidden = false;
+  }
+  async function formatOf(file) {
+    const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    const at = (i, ...header) => header.every((byte, n) => bytes[i + n] === byte);
+    if (at(0, 255, 216, 255)) return 'image/jpeg';
+    if (at(0, 137, 80, 78, 71, 13, 10, 26, 10)) return 'image/png';
+    if (at(0, 82, 73, 70, 70) && at(8, 87, 69, 66, 80)) return 'image/webp';
+    return null;
+  }
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => image.naturalWidth && image.naturalHeight ? resolve(image) : reject('unsupported');
+      image.onerror = () => reject('unsupported');
+      image.src = url;
+    });
+  }
+  async function convertImage(image) {
+    // Do not recompress native formats unless they exceed the upload limit.
+    // When a conversion is necessary, retain full size up to 4096 px on its
+    // long edge; desktop photo analysis samples at 3000 px.
+    const canvas = document.createElement('canvas');
+    const longest = Math.max(image.naturalWidth, image.naturalHeight);
+    const encode = quality => new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+    let side = Math.min(longest, maxCanvasSide);
+    try {
+      do {
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * side / longest));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * side / longest));
+        const context = canvas.getContext('2d', { alpha: false });
+        if (!context) throw 'unsupported';
+        // The browser has already applied the source image's orientation.
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        for (const quality of [.95, .90]) {
+          const blob = await encode(quality);
+          if (blob?.type === 'image/jpeg' && blob.size > 0 && blob.size <= maxBytes) return blob;
+        }
+        if (side <= minResizeSide) break;
+        side = minResizeSide;
+      } while (true);
+      throw 'tooLarge';
+    } finally {
+      canvas.width = canvas.height = 0; // Release the decoded canvas on mobile.
+    }
+  }
+  async function choose(file) {
+    if (!file || terminal) return;
+    if (activeRequest) abortUpload(false);
+    const revision = ++selection;
+    preparing = true;
+    retry = false;
+    announce('preparing');
+    syncControls();
+    let sourceUrl = '', nextUrl = '';
+    try {
+      if (!file.size) throw 'unsupported';
+      if (file.size > 64 * 1024 * 1024) throw 'tooLarge'; // Bound phone decode memory before reading it.
+      let mime = await formatOf(file);
+      if (revision !== selection) return;
+      const candidateType = file.type || (/\.heic$/i.test(file.name ?? '') ? 'image/heic'
+        : /\.heif$/i.test(file.name ?? '') ? 'image/heif' : '');
+      // Never put a document or unrecognized image in the decoder. A picker
+      // sometimes returns a blank MIME for HEIC/HEIF, so allow those suffixes.
+      if (!mime && !/^image\/(heic|heif|heic-sequence|heif-sequence|avif|tiff|bmp|x-ms-bmp|x-heic)$/i.test(candidateType)) throw 'unsupported';
+      const previewMime = mime || candidateType;
+      const source = file.type !== previewMime ? file.slice(0, file.size, previewMime) : file;
+      sourceUrl = pendingUrl = URL.createObjectURL(source);
+      let image;
+      try { image = await loadImage(sourceUrl); }
+      catch (error) { if (file.size > maxBytes) throw 'tooLarge'; throw error; }
+      if (revision !== selection) return;
+      let bytes = source;
+      if (!mime || bytes.size > maxBytes) { bytes = await convertImage(image); mime = 'image/jpeg'; }
+      if (revision !== selection) return;
+      nextUrl = bytes === source ? sourceUrl : URL.createObjectURL(bytes);
+      revoke(objectUrl);
+      photo = { bytes, mime };
+      objectUrl = nextUrl;
+      preview.src = objectUrl;
+      previewFrame.hidden = false;
+      guide.hidden = true;
+      announce('ready');
+    } catch (error) {
+      if (revision === selection) announce(error === 'tooLarge' ? 'tooLarge' : 'unsupported', 'error');
+    } finally {
+      if (pendingUrl === sourceUrl) pendingUrl = '';
+      if (sourceUrl !== objectUrl) revoke(sourceUrl);
+      if (nextUrl !== sourceUrl && nextUrl !== objectUrl) revoke(nextUrl);
+      if (revision === selection) { preparing = false; syncControls(); }
+    }
+  }
+  for (const input of [camera, gallery]) {
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.value = ''; // Allow selecting the same photo again after a failed attempt.
+      return choose(file);
+    });
+  }
+  takeButton.addEventListener('click', () => camera.click());
+  chooseButton.addEventListener('click', () => gallery.click());
+  function abortUpload(showMessage) {
+    if (!activeRequest) return;
+    const request = activeRequest;
+    activeRequest = null;
+    request.abort();
+    if (showMessage) { retry = true; announce('stopped'); }
+    syncControls();
+  }
+  function upload() {
+    if (!validRoute || !photo || activeRequest || preparing || terminal) return;
+    const request = new XMLHttpRequest();
+    activeRequest = request;
+    progress.removeAttribute('value');
+    announce('sending');
+    syncControls();
+    const finish = (key, tone, done = false) => {
+      if (activeRequest !== request) return;
+      activeRequest = null;
+      terminal = done;
+      retry = !done;
+      if (done) { photo = null; clearPreview(); pickers.hidden = actions.hidden = true; }
+      announce(key, tone);
+      syncControls();
+    };
+    try {
+      if (request.upload) {
+        request.upload.onprogress = event => {
+          if (activeRequest !== request || !event.lengthComputable || !event.total) return;
+          progress.value = Math.min(100, Math.floor(event.loaded * 100 / event.total));
+        };
+        request.upload.onload = () => { if (activeRequest === request) { progress.value = 100; announce('waiting'); } };
+      }
+      request.open('POST', route, true);
+      request.setRequestHeader('Content-Type', photo.mime);
+      request.timeout = 90000;
+      request.onload = () => {
+        const result = request.status;
+        if (result >= 200 && result < 300) finish('sent', 'success', true);
+        else if ([400, 403, 404, 409, 410].includes(result)) finish('expired', 'error', true);
+        else if (result === 413) finish('tooLarge', 'error');
+        else if (result === 415) finish('unsupported', 'error');
+        else finish(result === 0 ? 'connection' : 'failed', 'error');
+      };
+      request.onerror = request.ontimeout = () => finish('connection', 'error');
+      request.onabort = () => finish('stopped', '');
+      request.send(photo.bytes);
+    } catch { finish('connection', 'error'); }
+  }
+  send.addEventListener('click', upload);
+  cancel.addEventListener('click', () => abortUpload(true));
+  addEventListener('pagehide', () => {
+    ++selection;
+    preparing = false;
+    abortUpload(false);
+    photo = null;
+    clearPreview();
+    revoke(pendingUrl);
+    pendingUrl = '';
+    if (!terminal) announce('');
+    syncControls();
+  });
+  if (!validRoute) { terminal = true; pickers.hidden = actions.hidden = true; announce('expired', 'error'); }
+  syncControls();
+})();
+</script>
+</body>
+</html>

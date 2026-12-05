@@ -15,11 +15,11 @@ describe('export file scope', () => {
     ]);
   });
 
-  it.each(['stl', 'step'] as const)('lists only one pair of frames and a separately named tray for each face (%s)', fmt => {
-    expect(modelExportPlan('jig', fmt, true, true, true).map(p => p.filename)).toEqual([
-      `jig_base.${fmt}`, `jig_top_cover.${fmt}`, `jig_pcb_insert_top.${fmt}`, `jig_pcb_insert_bottom.${fmt}`,
+  it.each(['stl', 'step'] as const)('lists one two-pocket tray and a frame pair (%s)', fmt => {
+    expect(modelExportPlan('jig', fmt, true, true).map(p => p.filename)).toEqual([
+      `jig_base.${fmt}`, `jig_pcb_insert.${fmt}`, `jig_top_cover.${fmt}`,
     ]);
-    expect(modelExportPlan('stencil', fmt, true, true, true).map(p => p.filename)).toEqual([
+    expect(modelExportPlan('stencil', fmt, true, true).map(p => p.filename)).toEqual([
       `stencil_top.${fmt}`, `stencil_bottom.${fmt}`,
     ]);
   });
@@ -44,13 +44,13 @@ function setup(behavior?: (command: string, args?: Record<string, unknown>) => u
 }
 
 describe('model export transactions', () => {
-  it('writes top and bottom with separately captured geometry and only one shared frame pair', async () => {
+  it('writes a single tray with both pockets and both relief plans regardless of the selected printing face', async () => {
     const { invoke, options } = setup();
-    const plan = modelExportPlan('jig', 'stl', true, true, true);
+    const plan = modelExportPlan('jig', 'stl', true, true);
     const config = {
       ...DEFAULT, stencilPlacementEnabled: true, stencilSharedSheet: true, componentReliefEnabled: true,
       jigPrintSide: 'bottom' as const,
-      stencilPlacements: { top: { x: 6, y: 19, quarter: 0 as const }, bottom: { x: -4, y: -21, quarter: 2 as const } },
+      stencilPlacements: { top: { x: 6, y: 19, quarter: 0 as const, stencilFlipped: true }, bottom: { x: -4, y: -21, quarter: 2 as const, stencilFlipped: true } },
       componentReliefRegions: { top: [], bottom: [{
         id: 'underside-opamp', shape: 'rect' as const, depth: 12, x: 3, y: 2, width: 4, height: 2,
       }] },
@@ -62,32 +62,34 @@ describe('model export transactions', () => {
     const requests = invoke.mock.calls.filter(([command]) => command === 'export_stl').map(([, args]) => ({
       part: args?.part, params: args?.params, filename: String(args?.outputPath).split('\\').pop(),
     }));
-    const top = { jig_print_side: 'top', pcb_placement: { x: 6, y: 19, quarter: 0 },
-      pcb_placement_peer: { x: -4, y: -21, quarter: 2 }, component_relief_regions: [], insert_height: 8 };
-    const bottom = { jig_print_side: 'bottom', pcb_placement: { x: -4, y: -21, quarter: 2 },
-      pcb_placement_peer: { x: 6, y: 19, quarter: 0 }, component_relief_regions: [{ id: 'underside-opamp', depth: 12 }] };
+    const shared = {
+      shared_stencil_tray: true, jig_print_side: 'top',
+      pcb_placement: { x: 6, y: 19, quarter: 0, stencil_flipped: true },
+      pcb_placement_peer: { x: -4, y: -21, quarter: 2, stencil_flipped: true },
+      component_relief_regions: [],
+      component_relief_regions_peer: [{ id: 'underside-opamp', depth: 12 }],
+      insert_height: expect.closeTo(14.8),
+    };
     expect(requests).toMatchObject([
-      { part: 'base', params: top, filename: 'jig_base.stl' },
-      { part: 'top_cover', params: top, filename: 'jig_top_cover.stl' },
-      { part: 'pcb_insert', params: top, filename: 'jig_pcb_insert_top.stl' },
-      { part: 'pcb_insert', params: bottom, filename: 'jig_pcb_insert_bottom.stl' },
+      { part: 'base', params: shared, filename: 'jig_base.stl' },
+      { part: 'pcb_insert', params: shared, filename: 'jig_pcb_insert.stl' },
+      { part: 'top_cover', params: shared, filename: 'jig_top_cover.stl' },
     ]);
-    expect(requests[3].params).toHaveProperty('insert_height', expect.closeTo(14.8));
     expect(invoke).toHaveBeenLastCalledWith('commit_model_export', { token: 'ours' });
   });
 
-  it('rolls back the frame and other tray if the final tray cannot be exported', async () => {
+  it('rolls back staged files if the shared tray cannot be exported', async () => {
     const { invoke, options } = setup((command, args) => {
-      if (command === 'export_stl' && String(args?.outputPath).endsWith('jig_pcb_insert_bottom.step')) {
-        throw new Error('bottom tray is unsupported');
+      if (command === 'export_stl' && String(args?.outputPath).endsWith('jig_pcb_insert.step')) {
+        throw new Error('a slot conflicts with the shared tray');
       }
     });
-    const plan = modelExportPlan('jig', 'step', true, true, true);
+    const plan = modelExportPlan('jig', 'step', true, true);
     await expect(exportModels({ ...options, parts: plan })).rejects.toMatchObject({
-      completed: 3, total: 4, failedPart: 'insert_bottom', phase: 'write',
+      completed: 1, total: 3, failedPart: 'insert', phase: 'write',
     });
     expect(invoke.mock.calls.map(call => call[0])).toEqual([
-      'begin_model_export', 'export_stl', 'export_stl', 'export_stl', 'export_stl', 'abort_model_export',
+      'begin_model_export', 'export_stl', 'export_stl', 'abort_model_export',
     ]);
     expect(invoke).toHaveBeenLastCalledWith('abort_model_export', { token: 'ours' });
   });

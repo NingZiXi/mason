@@ -41,6 +41,9 @@ pub struct ComponentReliefRegion {
     /// Open the entire tray; depth remains stored for returning to blind mode.
     #[serde(default, skip_serializing_if = "is_false")]
     pub through: bool,
+    /// Allow a blind pocket to extend through the PCB locating edge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overhang: bool,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -54,6 +57,9 @@ pub struct PcbPlacement {
     pub y: f64,
     #[serde(default)]
     pub quarter: u8,
+    /// Whether this placement uses the photographed sheet face down.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stencil_flipped: bool,
 }
 
 /// 与前端 TS 类型保持一致的参数结构(v2 结构:参考商用钢网夹)
@@ -71,7 +77,7 @@ pub struct ScadParams {
     /// 空数组 = 无内孔
     #[serde(default)]
     pub pcb_outline_holes: Vec<Vec<[f64; 2]>>,
-    /// Optional second-face tray. The engine preserves the PCB support datum.
+    /// Optional underside components. The engine preserves the PCB support datum.
     #[serde(default)]
     pub component_relief_enabled: bool,
     #[serde(default = "default_component_relief_depth")]
@@ -80,10 +86,16 @@ pub struct ScadParams {
     pub jig_print_side: JigPrintSide,
     #[serde(default)]
     pub component_relief_regions: Vec<ComponentReliefRegion>,
+    /// The other pocket's relief plan, kept in canonical PCB coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_relief_regions_peer: Vec<ComponentReliefRegion>,
+    /// Both board placements are built into one physical tray.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_stencil_tray: bool,
     /// Board position on the stencil; omitted keeps the board centred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcb_placement: Option<PcbPlacement>,
-    /// The other printing side's slot enlarges the common frame, never this tray's cuts.
+    /// The other printing side's slot, cut into the tray in shared-tray mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcb_placement_peer: Option<PcbPlacement>,
     /// 钢网外缘长/宽(mm,可为矩形)—— 独立模式。
@@ -831,7 +843,7 @@ mod parameter_tests {
         assert!(serde_json::to_value(centred).unwrap().get("pcb_placement").is_none());
         raw["pcb_placement"] = json!({"x": -10.5, "y": 0.9, "quarter": 2});
         let placed: ScadParams = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(placed.pcb_placement, Some(PcbPlacement { x: -10.5, y: 0.9, quarter: 2 }));
+        assert_eq!(placed.pcb_placement, Some(PcbPlacement { x: -10.5, y: 0.9, quarter: 2, stencil_flipped: false }));
         assert_eq!(serde_json::to_value(placed).unwrap()["pcb_placement"], raw["pcb_placement"]);
         raw["pcb_placement_peer"] = json!({"x": 2.0, "y": 24.5, "quarter": 1});
         let shared = serde_json::from_value::<ScadParams>(raw.clone()).unwrap();
@@ -844,12 +856,61 @@ mod parameter_tests {
     }
 
     #[test]
+    fn shared_stencil_tray_preserves_both_poses_and_relief_plans() {
+        let mut raw = json!({
+            "pcb_size_x": 50, "pcb_size_y": 24, "pcb_thickness": 1.6,
+            "pcb_pocket_clearance": 0.2, "screw_spacing": 40,
+            "base_height": 4, "top_cover_height": 4, "jig_size": 140
+        });
+        let legacy = serde_json::to_value(serde_json::from_value::<ScadParams>(raw.clone()).unwrap()).unwrap();
+        assert!(legacy.get("shared_stencil_tray").is_none());
+        assert!(legacy.get("component_relief_regions_peer").is_none());
+        raw["shared_stencil_tray"] = json!(true);
+        raw["component_relief_enabled"] = json!(true);
+        raw["insert_height"] = json!(12.5);
+        raw["jig_print_side"] = json!("top");
+        raw["pcb_placement"] = json!({"x": 0.2, "y": 22.05, "quarter": 2, "stencil_flipped": true});
+        raw["pcb_placement_peer"] = json!({"x": 0.0, "y": -22.13, "quarter": 2, "stencil_flipped": true});
+        raw["component_relief_regions"] = json!([
+            {"id":"overhang", "shape":"rect", "x":1.0,"y":2.0,"width":3.0,"height":4.0,"depth":2.5,"overhang":true}
+        ]);
+        raw["component_relief_regions_peer"] = json!([
+            {"id":"switch", "shape":"circle", "x":-1.0,"y":-2.0,"width":4.0,"height":4.0,"depth":1.0,"through":true},
+            {"id":"antenna", "shape":"rect", "x":24.0,"y":2.0,"width":6.0,"height":4.0,"depth":3.0,"overhang":true}
+        ]);
+        let round_tripped = serde_json::to_value(serde_json::from_value::<ScadParams>(raw.clone()).unwrap()).unwrap();
+        for key in ["shared_stencil_tray", "jig_print_side", "insert_height", "pcb_placement", "pcb_placement_peer",
+            "component_relief_regions", "component_relief_regions_peer"] {
+            assert_eq!(round_tripped[key], raw[key], "{key}");
+        }
+    }
+
+    #[test]
     fn component_relief_polygon_points_require_coordinate_pairs() {
         let malformed = json!({
             "id":"polygon", "shape":"polygon", "x":0.0, "y":0.0,
             "width":4.0, "height":4.0, "points":[[0.0,0.0],[4.0,0.0,1.0],[0.0,4.0]]
         });
         assert!(serde_json::from_value::<ComponentReliefRegion>(malformed).is_err());
+    }
+
+    #[test]
+    fn component_relief_overhang_roundtrips_and_only_accepts_booleans() {
+        let mut raw = json!({"id":"antenna", "shape":"polygon", "x":24.0,"y":3.0,
+                             "width":6.0,"height":4.0,"depth":3.0,
+                             "points":[[21.0,1.0],[27.0,1.0],[27.0,5.0],[21.0,5.0]]});
+        let roundtrip = |value: &serde_json::Value| {
+            serde_json::to_value(serde_json::from_value::<ComponentReliefRegion>(value.clone()).unwrap()).unwrap()
+        };
+        assert_eq!(roundtrip(&raw), raw);
+        raw["overhang"] = json!(false);
+        assert!(roundtrip(&raw).get("overhang").is_none());
+        raw["overhang"] = json!(true);
+        assert_eq!(roundtrip(&raw), raw);
+        for invalid in [json!(null), json!(0), json!(1), json!("true")] {
+            raw["overhang"] = invalid;
+            assert!(serde_json::from_value::<ComponentReliefRegion>(raw.clone()).is_err());
+        }
     }
 
     #[test]

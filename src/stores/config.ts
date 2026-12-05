@@ -16,7 +16,7 @@ import { useParameterHistory } from "../composables/useParameterHistory";
 import { setPadOverrides, setPadScales, type ApertureOverride, type PadSide } from "../lib/pad-overrides";
 import { emptyReliefPlans, effectiveInsertHeight, materializeReliefDepths, type ComponentReliefPlans, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
 import { positioningPostLayout } from '../lib/positioning-post-layout';
-import { activeBoardPlacement, emptyPlacementPlans, isValidPlacement, placedSlotHalfXY, sharedSlotProfile, sharedStencilSheetActive, stencilPlacementStatus, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
+import { activeBoardPlacement, emptyPlacementPlans, isValidPlacement, placedSlotHalfXY, sameStencilPlacement, sharedSlotProfile, sharedStencilSheetActive, stencilPlacementStatus, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
 
 export type AppMode = "jig" | "stencil";
 
@@ -430,6 +430,34 @@ export const useConfigStore = defineStore("config", () => {
   const config = ref<AppConfig>(JSON.parse(JSON.stringify(DEFAULT)));
   let restoringParameters = false;
   const stencilPlacementDrafts = ref<StencilPlacementPlans>(emptyPlacementPlans());
+  const stencilPlacementSourceRevision = ref(0);
+  type PlacementContext = readonly [width: number, height: number, shared: boolean];
+  type PlacementState = { confirmed: StencilPlacementPlans; drafts: StencilPlacementPlans };
+  // Only inactive contexts are retained, for this board/scope and app session.
+  const retainedPlacementStates = new Map<string, PlacementState>();
+  const placementContext = (): PlacementContext => {
+    const c = config.value;
+    return [c.stencilSizeX, c.stencilSizeY, c.stencilSharedSheet];
+  };
+  function placementContextKey([width, height, shared]: PlacementContext) {
+    return Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
+      ? `${shared ? 'shared' : 'single'}:${width}:${height}` : null;
+  }
+  const copyPoses = (plans: StencilPlacementPlans): StencilPlacementPlans => ({
+    top: isValidPlacement(plans.top) ? { ...plans.top } : null,
+    bottom: isValidPlacement(plans.bottom) ? { ...plans.bottom } : null,
+  });
+  const hasPoses = (plans: StencilPlacementPlans) => !!(plans.top || plans.bottom);
+  function retainPlacementState(key: string | null, state: PlacementState) {
+    if (!key) return;
+    retainedPlacementStates.delete(key);
+    if (!hasPoses(state.confirmed) && !hasPoses(state.drafts)) return;
+    retainedPlacementStates.set(key, state);
+    if (retainedPlacementStates.size > 24) {
+      const oldest = retainedPlacementStates.keys().next();
+      if (!oldest.done) retainedPlacementStates.delete(oldest.value);
+    }
+  }
   const stencilPlacementHasDrafts = computed(() => sharedStencilSheetActive(config.value)
     && !!(stencilPlacementDrafts.value.top || stencilPlacementDrafts.value.bottom));
   const historyEpoch = ref(0);
@@ -503,14 +531,21 @@ export const useConfigStore = defineStore("config", () => {
     return positions;
   });
 
-  // Poses are calibrated to one physical sheet. Undo restores the dimensions
-  // and both poses together; normal edits require the sheet to be confirmed again.
-  watch(() => [config.value.stencilSizeX, config.value.stencilSizeY], () => {
+  // A pose is tied to a physical size and arrangement, not to other settings.
+  // Changing either makes an unconfirmed context; returning to an exact
+  // earlier context can reuse it without confusing it with another sheet.
+  watch(placementContext, (current, previous) => {
     if (restoringParameters) return;
+    const incoming = placementContextKey(current), outgoing = placementContextKey(previous);
+    if (incoming === outgoing) return;
     const c = config.value;
-    if (c.stencilSharedSheet && (c.stencilPlacements.top || c.stencilPlacements.bottom)) {
-      c.stencilPlacements = emptyPlacementPlans();
-    }
+    const confirmed = copyPoses(c.stencilPlacements);
+    retainPlacementState(outgoing, { confirmed, drafts: copyPoses(stencilPlacementDrafts.value) });
+    const retained = incoming ? retainedPlacementStates.get(incoming) : undefined;
+    if (incoming) retainedPlacementStates.delete(incoming);
+    const fromSingle = current[2] && !previous[2] && current[0] === previous[0] && current[1] === previous[1];
+    c.stencilPlacements = retained?.confirmed ?? emptyPlacementPlans();
+    stencilPlacementDrafts.value = retained?.drafts ?? (fromSingle ? confirmed : emptyPlacementPlans());
   }, { flush: 'sync' });
 
   // 板子/钢网尺寸变化 → 自动钳制到下界:
@@ -879,37 +914,45 @@ export const useConfigStore = defineStore("config", () => {
   }
 
   function resetStencilPlacement() {
+    retainedPlacementStates.clear();
     stencilPlacementDrafts.value = emptyPlacementPlans();
-    config.value.stencilSharedSheet = false;
-    config.value.stencilPlacementEnabled = false;
-    config.value.stencilPlacements = emptyPlacementPlans();
+    const c = config.value;
+    c.stencilPlacements = emptyPlacementPlans();
+    c.stencilSharedSheet = false;
+    c.stencilPlacementEnabled = false;
+    stencilPlacementSourceRevision.value++;
   }
 
-  // Keep drafts when switching faces; a different board or sheet invalidates both.
-  watch(() => {
+  function setSharedStencilSheet(enabled: boolean, samePhotoPlacements?: StencilPlacementPlans) {
     const c = config.value;
-    return [c.pcbOutlinePoints, c.stencilSizeX, c.stencilSizeY];
-  }, () => { stencilPlacementDrafts.value = emptyPlacementPlans(); }, { flush: 'sync' });
-
-  function setSharedStencilSheet(enabled: boolean) {
-    const c = config.value;
-    if (enabled === c.stencilSharedSheet) return;
+    const arrangementChanged = enabled !== c.stencilSharedSheet;
+    if (!arrangementChanged && (!enabled || c.stencilPlacementEnabled)) return;
     history.breakGroup();
-    if (enabled) {
-      const prior = c.stencilPlacements;
-      c.stencilPlacements = emptyPlacementPlans();
-      stencilPlacementDrafts.value = {
-        top: prior.top ? { ...prior.top } : null,
-        bottom: prior.bottom ? { ...prior.bottom } : null,
-      };
-    } else stencilPlacementDrafts.value = emptyPlacementPlans();
+    if (enabled) c.stencilPlacementEnabled = true;
+    if (!arrangementChanged) return;
     c.stencilSharedSheet = enabled;
+    if (!enabled || !samePhotoPlacements || !hasPoses(samePhotoPlacements)) return;
+
+    // The context watcher has restored any separately confirmed shared layout.
+    // Keep a complete one. Without a complete same-photo result, never combine
+    // a new face with an older confirmed face from another setup.
+    const restored = c.stencilPlacements;
+    if (restored.top && restored.bottom) return;
+    if (hasPoses(restored) && !(samePhotoPlacements.top && samePhotoPlacements.bottom)) return;
+
+    c.stencilPlacements = copyPoses(samePhotoPlacements);
+    const drafts = { ...stencilPlacementDrafts.value };
+    for (const side of STENCIL_SIDES) if (c.stencilPlacements[side]) drafts[side] = null;
+    stencilPlacementDrafts.value = drafts;
   }
 
   function setStencilPlacementDraft(side: JigPrintSide, draft: BoardPlacement | null) {
-    if (draft === null || isValidPlacement(draft)) {
-      stencilPlacementDrafts.value = { ...stencilPlacementDrafts.value, [side]: draft ? { ...draft } : null };
-    }
+    if (draft !== null && !isValidPlacement(draft)) return;
+    // Reselecting an angle or returning to the confirmed numbers has nothing
+    // to review and should leave the existing preview available.
+    const next = sameStencilPlacement(draft, config.value.stencilPlacements[side]) ? null : draft;
+    const drafts = stencilPlacementDrafts.value;
+    if (!sameStencilPlacement(next, drafts[side])) stencilPlacementDrafts.value = { ...drafts, [side]: next ? { ...next } : null };
   }
 
   /** Replace both sides' positions at once (a photo yields both), as one undo step. */
@@ -1063,8 +1106,14 @@ export const useConfigStore = defineStore("config", () => {
       restoringParameters = true;
       try {
         const { apertures, ...parameters } = snapshot;
+        const outgoing = placementContextKey(placementContext());
+        const confirmed = copyPoses(config.value.stencilPlacements);
         stencilPlacementDrafts.value = emptyPlacementPlans();
         Object.assign(config.value, parameters);
+        const incoming = placementContextKey(placementContext());
+        if (incoming !== outgoing) retainPlacementState(outgoing, { confirmed, drafts: emptyPlacementPlans() });
+        // Undo's snapshot is authoritative for the context it restored.
+        if (incoming) retainedPlacementStates.delete(incoming);
         for (const side of ['top', 'bottom'] as const) {
           const overrides = new Map(apertures[side]);
           const pads = side === 'top' ? config.value.stencilPadsTop : config.value.stencilPadsBottom;
@@ -1116,6 +1165,7 @@ export const useConfigStore = defineStore("config", () => {
     setComponentReliefDefaultDepth,
     stencilPlacementHasDrafts,
     stencilPlacementDrafts,
+    stencilPlacementSourceRevision: computed(() => stencilPlacementSourceRevision.value),
     setSharedStencilSheet,
     setStencilPlacementDraft,
     setStencilPlacements,

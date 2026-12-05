@@ -48,7 +48,7 @@ The core design goal is a minimal workflow of "drag in Gerber → export STL", w
 - Jig size auto-calculated from stencil size (5mm steps); base and cover reusable for same-size PCBs
 - Full irregular PCB outline reproduction with adjustable pocket clearance
 - Double-sided paste printing: choose the print side, estimate relief areas from underside pads with an adjustable allowance, or draw rectangles, circles, and polygons. Generated areas are appended, preserve manual work, and can be undone. Check actual component outlines and set depth or through cuts individually or in batches. Merge selected areas with matching cut modes and depths into one enclosing rectangle, including the space between them; the tray retains bare-board support and thickens as needed.
-- Off-centre and shared stencils: set offsets by hand or match a photo to the Gerber paste layers. When both sides are cut on one sheet, confirm each side separately and export one pair of frames plus a tray per side.
+- Off-centre and shared stencils: set offsets by hand or match a photo to the Gerber paste layers. The desktop app also accepts a photo from your phone via a QR code on the same Wi-Fi. When both sides are cut on one sheet, confirm each side separately and export one dual-pocket PCB tray and one pair of frames.
 
 ### PCB Stencil Mode
 - All-in-one stencil: PCB outer frame + top PCB pocket (depth = PCB thickness) + thin stencil layer at pocket bottom

@@ -28,7 +28,7 @@ function setup() {
   const ensurePart = vi.fn(async () => {});
   const cancelPreviewTasks = vi.fn();
   const create = new Function('THREE', 'cam', 'orbit', 'clearMeasureSpy', 'resetTopology', 'schedulePreload', 'ensurePart', 'cancelPreviewTasks', 'createPreviewFramingMotion', `
-    const scene = { value: new THREE.Scene() }, currentMesh = { value: null }, currentAssembly = { value: null };
+    const scene = { value: new THREE.Scene() }, currentMesh = { value: null }, currentAssembly = { value: null }, slotLabels = { value: [] };
     const camera = { value: cam }, controls = { value: orbit };
     const cancelCameraMotion = () => {}, settleCameraControls = () => {}, selectedView = { value: 'iso' };
     let currentMeshPart = null, framedBoardOutline = null, disposed = false, renderSeq = 0, cacheGeneration = 0, renderTimer = null, cameraMotion = null;

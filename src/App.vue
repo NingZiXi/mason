@@ -466,6 +466,20 @@ async function revealStencilSizeForReview(moveFocus = false) {
   await configFormRef.value?.revealStencilSize(true, mayFocus);
 }
 
+async function revealStencilPlacementForReview() {
+  const origin = document.activeElement;
+  const sequence = ++importGuideSequence;
+  if (appMode.value !== 'jig') return;
+  sidebarAnimating.value = true;
+  sidebarHidden.value = false;
+  collapsed.value.config = false;
+  autoHeights.value.config = true;
+  saveSettings();
+  await waitForSidebarLayout();
+  if (sequence !== importGuideSequence || appMode.value !== 'jig' || sidebarHidden.value || collapsed.value.config) return;
+  configFormRef.value?.revealStencilPlacement(() => document.activeElement === origin || document.activeElement === document.body);
+}
+
 async function revealBoardOutlineForReview() {
   sidebarHidden.value = false;
   collapsed.value.gerber = false;
@@ -737,7 +751,8 @@ onBeforeUnmount(() => {
       <section class="app-preview">
         <ModelPreview :choosing-panel="gerberImport?.choosingPanel" :import-error="gerberImport?.error"
           @pick-gerber="gerberImport?.pickFile()" @drop-gerber="gerberImport?.processFile($event)"
-          :class="{ 'is-layout-animating': sidebarAnimating }" @review-stencil-size="revealStencilSizeForReview(true)" @review-board-outline="revealBoardOutlineForReview" />
+          :class="{ 'is-layout-animating': sidebarAnimating }" @review-stencil-size="revealStencilSizeForReview(true)" @review-board-outline="revealBoardOutlineForReview"
+          @review-stencil-placement="revealStencilPlacementForReview" />
       </section>
     </main>
     <OnboardingTour v-if="tourOpen" :mode="appMode" @close="finishTour" />

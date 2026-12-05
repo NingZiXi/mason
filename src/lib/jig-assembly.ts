@@ -5,6 +5,7 @@ import { buildPcbPreview, recolorPcbPreview } from "./pcb-preview";
 import { getModelPalette, type ModelPalette } from "./model-palette";
 import { orientBoardPads, type JigPrintSide } from './component-relief';
 import { placeBoardPads, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from './stencil-placement';
+import { buildSharedSlotGuides, disposeSharedSlotGuides, recolorSharedSlotGuides, reflectionOnSheet, showSharedSlotSide, SLOT_GUIDES } from './jig-slot-guides';
 
 type Ring = readonly (readonly [number, number])[];
 // Visual sheet thickness only; this is not the independent printed-stencil setting.
@@ -55,7 +56,7 @@ const appearanceStates = new WeakMap<THREE.Group, AssemblyAppearance>();
 function getAppearance(group: THREE.Group) {
   const existing = appearanceStates.get(group);
   if (existing) return existing;
-  const parts = group.children.map((object): PartAppearance => {
+  const parts = group.children.filter(object => object.name !== SLOT_GUIDES).map((object): PartAppearance => {
     const materials = new Map<THREE.Material, MaterialAppearance>();
     object.traverse(child => {
       if (!(child instanceof THREE.Mesh)) return;
@@ -67,7 +68,7 @@ function getAppearance(group: THREE.Group) {
     });
     return { object, materials, amount: object.visible ? 1 : 0, opacity: 1, transition: null };
   });
-  const pcb = parts.find(part => part.object.name === "pcb");
+  const pcb = parts.find(part => part.object.name === "pcb" || part.object.name === "pcb-placement");
   const stencil = parts.find(part => part.object.name === "metal-stencil");
   const state: AssemblyAppearance = {
     relief: false, parts, layers: [pcb, stencil],
@@ -117,12 +118,11 @@ export function setJigReliefInspection(group: THREE.Group, enabled: boolean) {
 
 /** Retint the existing assembly without invalidating its geometry or pose. */
 export function recolorJigAssembly(group: THREE.Group, palette: ModelPalette) {
+  const pcb = group.getObjectByName("pcb");
+  if (pcb instanceof THREE.Mesh) recolorPcbPreview(pcb, palette);
+  recolorSharedSlotGuides(group.getObjectByName(SLOT_GUIDES), palette);
   for (const object of group.children) {
-    if (!(object instanceof THREE.Mesh)) continue;
-    if (object.name === "pcb") {
-      recolorPcbPreview(object, palette);
-      continue;
-    }
+    if (!(object instanceof THREE.Mesh) || object === pcb) continue;
     const part = object.name as keyof ModelPalette["parts"];
     const plastic = Object.prototype.hasOwnProperty.call(palette.parts, part);
     const color = plastic ? palette.parts[part] : ({
@@ -232,6 +232,38 @@ export function setJigExplosion(group: THREE.Group, amount: number) {
   group.updateMatrixWorld(true);
 }
 
+const sharedBoardStates = new WeakMap<THREE.Group, {
+  carrier: THREE.Group;
+  board: THREE.Object3D;
+  positions: Record<JigPrintSide, BoardPlacement>;
+  height: number;
+  thickness: number;
+}>();
+
+function seatJigBoard(board: THREE.Object3D, side: JigPrintSide, height: number, thickness: number) {
+  board.rotation.x = side === 'bottom' ? Math.PI : 0;
+  board.position.y = side === 'bottom' ? height : height - thickness;
+}
+
+function placeJigBoard(carrier: THREE.Group, pose: BoardPlacement) {
+  // Board +y is scene -z, so a counter-clockwise turn from above is +Y rotation.
+  carrier.rotation.y = pose.quarter * Math.PI / 2;
+  carrier.position.x = pose.x;
+  carrier.position.z = -pose.y;
+}
+
+/** Both valid shared pockets face the same way on the physical sheet.
+ * Moving the board in that fixed assembly needs no new mesh or texture. */
+export function setSharedJigPrintingSide(group: THREE.Group, side: JigPrintSide): boolean {
+  const state = sharedBoardStates.get(group);
+  if (!state) return false;
+  placeJigBoard(state.carrier, state.positions[side]);
+  seatJigBoard(state.board, side, state.height, state.thickness);
+  showSharedSlotSide(group.getObjectByName(SLOT_GUIDES), side);
+  group.updateMatrixWorld(true);
+  return true;
+}
+
 /** STL coordinates are already Y-up. Keep cached originals untouched. */
 export function buildJigAssembly(
   parts: Record<"insert" | "base" | "cover", THREE.BufferGeometry>,
@@ -254,6 +286,8 @@ export function buildJigAssembly(
   // the recesses must open downwards, toward the tray.
   base.position.y = options.insertHeight - options.baseHeight;
   const sheetThickness = options.stencilSizeX && options.stencilSizeY ? ASSEMBLY_STENCIL_THICKNESS : 0;
+  const sideUp = options.jigPrintSide ?? 'top';
+  const placement = options.placement ?? options.sharedPositions?.[sideUp];
   addPart("cover").position.y = options.insertHeight + sheetThickness;
 
   if (options.pcbOutlinePoints && options.pcbOutlinePoints.length >= 3) {
@@ -265,19 +299,19 @@ export function buildJigAssembly(
       palette,
     });
     pcb.name = "pcb";
-    if (options.jigPrintSide === 'bottom') {
-      pcb.rotation.x = Math.PI;
-      pcb.position.y = options.insertHeight;
-    } else pcb.position.y = options.insertHeight - thickness;
-    const placement = options.placement;
+    seatJigBoard(pcb, sideUp, options.insertHeight, thickness);
     if (placement) {
-      // Board +y is scene -z, so a counter-clockwise turn seen from above is +Y rotation.
       const carrier = new THREE.Group();
       carrier.name = "pcb-placement";
-      carrier.rotation.y = placement.quarter * Math.PI / 2;
-      carrier.position.set(placement.x, 0, -placement.y);
+      placeJigBoard(carrier, placement);
       carrier.add(pcb);
       group.add(carrier);
+      const top = options.sharedPositions?.top;
+      const bottom = options.sharedPositions?.bottom;
+      if (top && bottom && reflectionOnSheet(bottom, top) === 'top') {
+        sharedBoardStates.set(group, { carrier, board: pcb, positions: { top: { ...top }, bottom: { ...bottom } },
+          height: options.insertHeight, thickness });
+      }
     } else group.add(pcb);
   }
   if (sheetThickness) {
@@ -294,10 +328,8 @@ export function buildJigAssembly(
         const placed = placeBoardPads(source ?? [], side, pose);
         // Each pose is in its own printing view. Put both aperture groups on
         // the physical sheet face that is currently up before drawing the mask.
-        return orientBoardPads(placed, !!pose.stencilFlipped === !!options.placement?.stencilFlipped ? 'top' : 'bottom');
-      }) : options.placement
-        ? placeBoardPads(selectedPads, options.jigPrintSide ?? 'top', options.placement)
-        : orientBoardPads(selectedPads, options.jigPrintSide ?? 'top');
+        return orientBoardPads(placed, reflectionOnSheet(pose, placement));
+      }) : placement ? placeBoardPads(selectedPads, sideUp, placement) : orientBoardPads(selectedPads, sideUp);
     const geometry = new THREE.PlaneGeometry(width, height);
     geometry.rotateX(-Math.PI / 2);
     const stencil = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
@@ -307,6 +339,11 @@ export function buildJigAssembly(
     stencil.name = "metal-stencil";
     stencil.position.y = options.insertHeight + sheetThickness / 2;
     group.add(stencil);
+    if (options.sharedPositions && options.pcbOutlinePoints) {
+      const guides = buildSharedSlotGuides({ outline: options.pcbOutlinePoints, placements: options.sharedPositions,
+        activeSide: sideUp, height: options.insertHeight + sheetThickness + .06, palette });
+      if (guides) group.add(guides);
+    }
   }
 
   // Only the perimeter holes receive screws. The four corner posts belong to
@@ -361,10 +398,10 @@ export function buildJigAssembly(
   const gap = Math.max(16, Math.max(size.x, size.z) * 0.14,
     options.baseHeight + options.topCoverHeight, 2 * Math.max(options.baseHeight, options.nutHeight) + 4);
   const levels: Record<string, number> = {
-    insert: 0, pcb: 0.5, base: 1, "metal-stencil": 2, cover: 3,
+    insert: 0, pcb: 0.5, "pcb-placement": 0.5, base: 1, "metal-stencil": 2, [SLOT_GUIDES]: 2, cover: 3,
     "screw-shafts": 4, "screw-heads": 4, "screw-sockets": 4, nuts: 0.5,
   };
-  explosionStates.set(group, group.children.map(object => ({ object, y: object.position.y, lift: gap * levels[object.name] })));
+  explosionStates.set(group, group.children.map(object => ({ object, y: object.position.y, lift: gap * (levels[object.name] ?? 0) })));
   recolorJigAssembly(group, palette);
   group.updateMatrixWorld(true);
   return group;
@@ -374,6 +411,8 @@ export function buildJigAssembly(
 export function disposeJigAssembly(group: THREE.Group) {
   explosionStates.delete(group);
   appearanceStates.delete(group);
+  sharedBoardStates.delete(group);
+  disposeSharedSlotGuides(group.getObjectByName(SLOT_GUIDES));
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   group.traverse(object => {

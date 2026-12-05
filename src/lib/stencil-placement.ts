@@ -1,5 +1,6 @@
 import { orientBoardPads, orientBoardRing, type JigPrintSide } from './component-relief';
 import type { PadPolygon } from './gerber/pads';
+import { pointInPolygon } from './gerber/geometry';
 
 export type QuarterTurn = 0 | 1 | 2 | 3;
 
@@ -13,13 +14,14 @@ export interface BoardPlacement {
   x: number;
   y: number;
   quarter: QuarterTurn;
-  /** Display only: print this side with the photographed stencil face down. */
+  /** Print this side with the photographed stencil face down. */
   stencilFlipped?: boolean;
 }
 
 /** The fields the CAD engine reads. */
-export function enginePlacement(p: BoardPlacement | null): Pick<BoardPlacement, 'x' | 'y' | 'quarter'> | null {
-  return p ? { x: p.x, y: p.y, quarter: p.quarter } : null;
+export interface EnginePlacement { x: number; y: number; quarter: QuarterTurn; stencil_flipped?: true }
+export function enginePlacement(p: BoardPlacement | null, includeOrientation = false): EnginePlacement | null {
+  return p ? { x: p.x, y: p.y, quarter: p.quarter, ...(includeOrientation && p.stencilFlipped ? { stencil_flipped: true } : {}) } : null;
 }
 
 /** One placement per printing side: a double-sided stencil holds both faces' copies. */
@@ -31,6 +33,11 @@ export const MAX_PLACEMENT_OFFSET = 300;
 export const MIN_PLACEMENT_GRIP_MM = 1;
 export const STENCIL_SIDES = ['top', 'bottom'] as const;
 export const oppositePrintSide = (side: JigPrintSide): JigPrintSide => side === 'top' ? 'bottom' : 'top';
+
+export function sameStencilPlacement(a: BoardPlacement | null, b: BoardPlacement | null): boolean {
+  return a === b || a !== null && b !== null && a.x === b.x && a.y === b.y && a.quarter === b.quarter
+    && !!a.stencilFlipped === !!b.stencilFlipped;
+}
 
 interface PlacementConfig {
   appMode?: 'jig' | 'stencil';
@@ -55,6 +62,21 @@ export function peerBoardPlacement(c: PlacementConfig): BoardPlacement | null {
   if (!sharedStencilSheetActive(c)) return null;
   const peer = c.stencilPlacements[oppositePrintSide(c.jigPrintSide)];
   return isValidPlacement(peer) ? peer : null;
+}
+
+/** A single tray can keep the sheet clamped only if both positions use the same face. */
+export function sharedStencilTrayPlacements(c: PlacementConfig) {
+  const { top, bottom } = c.stencilPlacements;
+  return sharedStencilSheetActive(c) && isValidPlacement(top) && isValidPlacement(bottom)
+    && !!top.stencilFlipped === !!bottom.stencilFlipped ? { top, bottom } : null;
+}
+
+/** Geometry keys do not vary when switching the displayed station of one physical tray. */
+export function placementGeometryKey(c: PlacementConfig): string | null {
+  if (c.appMode === 'stencil' || !c.stencilPlacementEnabled) return null;
+  const pair = sharedStencilTrayPlacements(c);
+  return pair ? JSON.stringify(['shared-tray', enginePlacement(pair.top, true), enginePlacement(pair.bottom, true)])
+    : JSON.stringify([c.jigPrintSide, enginePlacement(activeBoardPlacement(c)), enginePlacement(peerBoardPlacement(c))]);
 }
 
 /** The screen must refresh even when only the physical sheet orientation changes. */
@@ -184,16 +206,66 @@ export function frameContactAllowance(c: Pick<ClampConfig, 'baseHeight' | 'topCo
   return Math.max(c.baseHeight > 1 ? 1 : 0, coverContactAllowance(c.topCoverHeight));
 }
 
-export type StencilPlacementStatus = 'ready' | 'incomplete' | 'off-sheet' | 'not-enough-grip';
+// Minimum continuous material between the clearance-expanded PCB slots.
+const SHARED_SLOT_WEB = 0.4;
+type SlotRing = ReadonlyArray<readonly [number, number]>;
+type SlotPoint = SlotRing[number];
+const crossSlotEdge = (a: SlotPoint, b: SlotPoint, p: SlotPoint) =>
+  (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+
+function slotPointDistanceSquared(p: SlotPoint, a: SlotPoint, b: SlotPoint) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const lengthSquared = dx * dx + dy * dy;
+  const ux = p[0] - a[0], uy = p[1] - a[1];
+  const t = lengthSquared ? Math.max(0, Math.min(1, (ux * dx + uy * dy) / lengthSquared)) : 0;
+  return (ux - t * dx) ** 2 + (uy - t * dy) ** 2;
+}
+
+function slotEdgesTooClose(a: SlotPoint, b: SlotPoint, c: SlotPoint, d: SlotPoint, separation: number) {
+  if (Math.min(a[0], b[0]) - Math.max(c[0], d[0]) > separation
+    || Math.min(c[0], d[0]) - Math.max(a[0], b[0]) > separation
+    || Math.min(a[1], b[1]) - Math.max(c[1], d[1]) > separation
+    || Math.min(c[1], d[1]) - Math.max(a[1], b[1]) > separation) return false;
+  const abC = crossSlotEdge(a, b, c), abD = crossSlotEdge(a, b, d);
+  const cdA = crossSlotEdge(c, d, a), cdB = crossSlotEdge(c, d, b);
+  if (abC * abD < 0 && cdA * cdB < 0) return true;
+  const limit = separation * separation;
+  return slotPointDistanceSquared(a, c, d) <= limit || slotPointDistanceSquared(b, c, d) <= limit
+    || slotPointDistanceSquared(c, a, b) <= limit || slotPointDistanceSquared(d, a, b) <= limit;
+}
+
+/** Test the placed outlines, not their axis-aligned boxes. Two round buffered
+ * slots can only leave a continuous wall when the original borders are separated
+ * by both clearances plus the wall width. CAD checks the manufactured polygons. */
+function sharedStencilSlotsOverlap(c: ClampConfig, pair: NonNullable<ReturnType<typeof sharedStencilTrayPlacements>>) {
+  const topBounds = placedBoardBounds(c, 'top')!, bottomBounds = placedBoardBounds(c, 'bottom')!;
+  const separation = Math.max(0, c.pcbPocketClearance) * 2 + SHARED_SLOT_WEB - GRIP_EPSILON;
+  if (Math.max(topBounds.minX - bottomBounds.maxX, bottomBounds.minX - topBounds.maxX,
+    topBounds.minY - bottomBounds.maxY, bottomBounds.minY - topBounds.maxY) > separation) return false;
+  const board = boardOutlineForPlacement(c);
+  const top = placeBoardRing(board, 'top', pair.top), bottom = placeBoardRing(board, 'bottom', pair.bottom);
+  if (pointInPolygon(top[0][0], top[0][1], bottom) || pointInPolygon(bottom[0][0], bottom[0][1], top)) return true;
+  for (let i = 0; i < top.length; i++) {
+    const a = top[i], b = top[(i + 1) % top.length];
+    for (let j = 0; j < bottom.length; j++) {
+      if (slotEdgesTooClose(a, b, bottom[j], bottom[(j + 1) % bottom.length], separation)) return true;
+    }
+  }
+  return false;
+}
+export type StencilPlacementStatus = 'ready' | 'incomplete' | 'off-sheet' | 'not-enough-grip' | 'orientation-mismatch' | 'pockets-overlap';
 export function stencilPlacementStatus(c: ClampConfig): StencilPlacementStatus {
   if (c.appMode === 'stencil' || !c.stencilPlacementEnabled) return 'ready';
   const shared = sharedStencilSheetActive(c);
   if (shared && (!isValidPlacement(c.stencilPlacements.top) || !isValidPlacement(c.stencilPlacements.bottom))) return 'incomplete';
+  const pair = sharedStencilTrayPlacements(c);
+  if (shared && !pair) return 'orientation-mismatch';
   const half = placedSlotHalfXY(c);
   if (!half) return 'ready';
   const hx = c.stencilSizeX / 2, hy = c.stencilSizeY / 2;
   const guard = GRIP_EPSILON;
   if (half.hx - c.pcbPocketClearance > hx + guard || half.hy - c.pcbPocketClearance > hy + guard) return 'off-sheet';
+  if (pair && sharedStencilSlotsOverlap(c, pair)) return 'pockets-overlap';
   const { rim, compact } = sharedSlotProfile(c, half);
   const loss = c.windowGap + (compact ? 0 : frameContactAllowance(c));
   const grip = Math.min(hx - Math.max(hx - c.stencilLip, half.hx + rim), hy - Math.max(hy - c.stencilLip, half.hy + rim)) - loss;

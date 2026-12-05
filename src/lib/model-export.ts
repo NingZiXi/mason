@@ -1,6 +1,5 @@
 import type { AppConfig } from '../stores/config';
 import { buildScadParams, previewPartParams } from './model-params';
-import type { JigPrintSide } from './component-relief';
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -8,24 +7,15 @@ export type ModelPartName = 'base' | 'insert' | 'cover' | 'stencil_top' | 'stenc
 
 export interface ModelExportPart {
   /** UI part identifier, used to translate errors and progress labels. */
-  name: ModelPartName | 'insert_top' | 'insert_bottom';
+  name: ModelPartName;
   rust: string;
   filename: string;
-  /** Only the shared sheet trays select a printing face explicitly. */
-  printSide?: JigPrintSide;
   params?: Record<string, unknown>;
   bytes?: ArrayBuffer;
 }
 
 /** The confirmation and the writer use the same ordered list, independent of the visible tab. */
-export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', hasTop: boolean, hasBottom: boolean,
-  sharedSheet = false): ModelExportPart[] {
-  if (mode === 'jig' && sharedSheet) return [
-    { name: 'base', rust: 'base', filename: `jig_base.${fmt}` },
-    { name: 'cover', rust: 'top_cover', filename: `jig_top_cover.${fmt}` },
-    { name: 'insert_top', rust: 'pcb_insert', filename: `jig_pcb_insert_top.${fmt}`, printSide: 'top' },
-    { name: 'insert_bottom', rust: 'pcb_insert', filename: `jig_pcb_insert_bottom.${fmt}`, printSide: 'bottom' },
-  ];
+export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', hasTop: boolean, hasBottom: boolean): ModelExportPart[] {
   if (mode === 'jig') return [
     { name: 'base', rust: 'base', filename: `jig_base.${fmt}` },
     { name: 'insert', rust: 'pcb_insert', filename: `jig_pcb_insert.${fmt}` },
@@ -40,28 +30,14 @@ export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', ha
 type ExportParams = ReturnType<typeof buildScadParams>;
 type CapturedModelExportPart = ModelExportPart & { params: ExportParams };
 
-/** Freeze the geometry used by preflight, cache lookups and the eventual write.
- * The shared frames can use either confirmed side; choose top consistently. */
+/** Freeze the geometry shared by the validation, cache lookup and file writes.
+ * A two-pocket tray already contains both faces in its model parameters. */
 export function captureModelExportParts(config: AppConfig, plan: readonly ModelExportPart[],
   cachedPart?: (part: ModelPartName, params: ExportParams) => ArrayBuffer | undefined): CapturedModelExportPart[] {
-  const shared = plan.some(part => part.printSide !== undefined);
-  const paramsBySide = new Map<JigPrintSide, ExportParams>();
-  const single = shared ? undefined
-    : config.appMode === 'jig' ? buildScadParams(config, [], []) : buildScadParams(config);
+  const params = config.appMode === 'jig' ? buildScadParams(config, [], []) : buildScadParams(config);
   return plan.map(part => {
-    let params = single;
-    if (!params) {
-      const side = part.printSide ?? 'top';
-      params = paramsBySide.get(side);
-      if (!params) {
-        const sideConfig = { ...config, jigPrintSide: side };
-        params = buildScadParams(sideConfig, [], []);
-        paramsBySide.set(side, params);
-      }
-    }
-    const cacheKey = part.name === 'insert_top' || part.name === 'insert_bottom' ? 'insert' : part.name;
-    const snapshot: ExportParams = JSON.parse(JSON.stringify(previewPartParams(params, cacheKey)));
-    const bytes = cachedPart?.(cacheKey, snapshot);
+    const snapshot: ExportParams = JSON.parse(JSON.stringify(previewPartParams(params, part.name)));
+    const bytes = cachedPart?.(part.name, snapshot);
     return { ...part, params: snapshot, ...(bytes ? { bytes } : {}) };
   });
 }

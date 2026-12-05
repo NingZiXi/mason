@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n';
 import { DEFAULT, useConfigStore } from '../stores/config';
 import { effectiveInsertHeight, type ComponentReliefMergeResult, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
 import { buildScadParams } from '../lib/model-params';
+import { sharedStencilSheetActive, stencilPlacementStatus } from '../lib/stencil-placement';
 import InlineHelp from './InlineHelp.vue';
 import MotionCollapse from './MotionCollapse.vue';
 import SlidingIndicator from './SlidingIndicator.vue';
@@ -22,14 +23,18 @@ const ejectHoleEnabled = computed({
 const editorOpen = ref(false);
 const editorLoaded = ref(false);
 const regions = computed(() => c.value.componentReliefRegions[c.value.jigPrintSide]);
-const entryStatus = computed(() => !c.value.componentReliefEnabled ? 'off' : regions.value.length ? 'ready' : 'pending');
-const entryStatusLabel = { off: 'relief.entryOff', ready: 'relief.entryOn', pending: 'relief.entryPending' } as const;
+const boardReady = computed(() => c.value.pcbOutlinePoints.length >= 3);
+const reliefActive = computed(() => boardReady.value && c.value.componentReliefEnabled);
+const entryStatus = computed(() => !boardReady.value ? 'awaiting-board' : !reliefActive.value ? 'off' : regions.value.length ? 'ready' : 'pending');
+const entryStatusLabel = { 'awaiting-board': 'relief.entryAwaitingBoard', off: 'relief.entryOff',
+  ready: 'relief.entryOn', pending: 'relief.entryPending' } as const;
 const undersidePads = computed(() => c.value.jigPrintSide === 'top' ? c.value.stencilPadsBottom : c.value.stencilPadsTop);
 const trayHeight = computed(() => effectiveInsertHeight(c.value));
 const trayHeightCaption = computed(() => t('relief.trayHeight', { height: trayHeight.value.toFixed(2).replace(/0$/, '') }));
 let revealFrom: HTMLButtonElement | undefined;
 
 function toggleRelief(event: MouseEvent) {
+  if (!boardReady.value) return;
   const enable = !c.value.componentReliefEnabled;
   revealFrom = enable ? event.currentTarget as HTMLButtonElement : undefined;
   c.value.componentReliefEnabled = enable;
@@ -43,7 +48,7 @@ function choosePrintSide(side: JigPrintSide) {
 function revealEditorEntry(panel: Element) {
   const trigger = revealFrom;
   revealFrom = undefined;
-  if (!trigger?.isConnected || !c.value.componentReliefEnabled) return;
+  if (!trigger?.isConnected || !reliefActive.value) return;
   const sidebar = panel.closest<HTMLElement>('.app-sidebar');
   const entry = panel.querySelector('[data-relief-editor-entry]');
   if (!sidebar || !entry) return;
@@ -57,33 +62,50 @@ function revealEditorEntry(panel: Element) {
 }
 
 function openEditor() {
+  if (!reliefActive.value) return;
   editorLoaded.value = true;
   editorOpen.value = true;
 }
-function reliefParams(proposed: ComponentReliefRegion[]) {
-  // These 2D operations need only the tray geometry, never the paste-pad arrays.
-  return buildScadParams({ ...c.value, stencilPadsTop: [], stencilPadsBottom: [],
-    componentReliefRegions: { ...c.value.componentReliefRegions, [c.value.jigPrintSide]: proposed } });
+function reliefParams(proposed: ComponentReliefRegion[], merge = false) {
+  const selected = c.value.jigPrintSide;
+  const config = { ...c.value,
+    componentReliefRegions: { ...c.value.componentReliefRegions, [selected]: proposed } };
+  // Relief may be edited before the shared layout is confirmed. Once ready,
+  // validate the full tray so the other pocket's cuts and support are included.
+  if (sharedStencilSheetActive(config) && (store.stencilPlacementHasDrafts || stencilPlacementStatus(config) !== 'ready')) {
+    config.stencilSharedSheet = false;
+  }
+  const params = buildScadParams(config, [], []);
+  // The merge command edits the incoming active plan, then validates both.
+  // Preview and ordinary validation keep the canonical top-first order.
+  if (!merge || !params.shared_stencil_tray || selected === 'top') return params;
+  return { ...params, jig_print_side: selected,
+    pcb_placement: params.pcb_placement_peer, pcb_placement_peer: params.pcb_placement,
+    component_relief_regions: params.component_relief_regions_peer,
+    component_relief_regions_peer: params.component_relief_regions };
 }
+// Cancel an in-flight geometry check if the actual tray or the peer plan changes.
+const reliefValidationContext = computed(() => editorOpen.value ? JSON.stringify(reliefParams([])) : '');
+
 function validateRegions(proposed: ComponentReliefRegion[]): Promise<{ valid: boolean; error?: string }> {
   return invoke('validate_component_relief', { params: reliefParams(proposed) });
 }
 function mergeRegions(proposed: ComponentReliefRegion[], gap: number, selectedIds: string[]): Promise<ComponentReliefMergeResult> {
-  return invoke('merge_component_relief', { params: reliefParams(proposed), gap, selectedIds });
+  return invoke('merge_component_relief', { params: reliefParams(proposed, true), gap, selectedIds });
 }
 watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.appMode], () => {
   editorOpen.value = false;
-  if (!c.value.componentReliefEnabled || c.value.appMode !== 'jig') revealFrom = undefined;
+  if (!reliefActive.value || c.value.appMode !== 'jig') revealFrom = undefined;
 });
 </script>
 
 <template>
-  <section v-if="c.appMode === 'jig' && c.pcbOutlinePoints.length >= 3" class="relief-section" :class="{ 'is-enabled': c.componentReliefEnabled }" :aria-label="t('relief.title')">
+  <section v-if="c.appMode === 'jig'" class="relief-section" :class="{ 'is-enabled': reliefActive }" :aria-label="t('relief.title')">
     <InlineHelp id="component-relief-help" topic="relief" :label="t('relief.title')">
       <span class="section-title">{{ t('relief.title') }}</span>
       <template #trailing><span class="entry-state" :class="`state-${entryStatus}`" aria-live="polite">{{ t(entryStatusLabel[entryStatus]) }}</span></template>
     </InlineHelp>
-    <button type="button" class="relief-entry" role="switch" :aria-checked="c.componentReliefEnabled"
+    <button type="button" class="relief-entry" role="switch" :aria-checked="reliefActive" :disabled="!boardReady"
       :aria-label="t('relief.title')" :aria-describedby="`${entryId}-hint`" :aria-controls="`${entryId}-settings`"
       @click="toggleRelief">
       <span class="entry-art" aria-hidden="true">
@@ -99,14 +121,14 @@ watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.a
       </span>
       <span class="entry-copy">
         <span class="entry-title">{{ t('relief.enabled') }}</span>
-        <span :id="`${entryId}-hint`" class="entry-hint">{{ t('relief.entryHint') }}</span>
+        <span :id="`${entryId}-hint`" class="entry-hint">{{ t(boardReady ? 'relief.entryHint' : 'relief.importFirst') }}</span>
       </span>
       <span class="entry-switch" aria-hidden="true"><span class="entry-thumb">
         <svg viewBox="0 0 12 12" width="12" height="12"><path d="m3 6 2 2 4-4" /></svg>
       </span></span>
     </button>
-    <MotionCollapse :id="`${entryId}-settings`" :open="c.componentReliefEnabled" @shown="revealEditorEntry">
-      <div class="relief-settings">
+    <MotionCollapse :id="`${entryId}-settings`" :open="reliefActive" @shown="revealEditorEntry">
+      <div v-if="boardReady" class="relief-settings">
         <div class="side-heading">
           <span :id="`${entryId}-print-side`" class="field-label">{{ t('relief.printSide') }}</span>
           <span class="underside-label" aria-live="polite">{{ t(c.jigPrintSide === 'top' ? 'relief.undersideBottom' : 'relief.undersideTop') }}</span>
@@ -142,10 +164,10 @@ watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.a
         </div>
       </div>
     </MotionCollapse>
-    <ComponentReliefEditor v-if="editorLoaded" v-model="editorOpen" v-model:eject-hole-enabled="ejectHoleEnabled" :regions="regions"
+    <ComponentReliefEditor v-if="editorLoaded && boardReady" v-model="editorOpen" v-model:eject-hole-enabled="ejectHoleEnabled" :regions="regions"
       :outline="c.pcbOutlinePoints" :holes="c.pcbOutlineHoles" :pads="undersidePads" :print-side="c.jigPrintSide"
-      :width="c.pcbSizeX" :height="c.pcbSizeY" :depth="c.componentReliefDepth"
-      :validate-regions="validateRegions" :merge-regions="mergeRegions"
+      :width="c.pcbSizeX" :height="c.pcbSizeY" :tray-size="c.jigSize" :depth="c.componentReliefDepth"
+      :validation-context="reliefValidationContext" :validate-regions="validateRegions" :merge-regions="mergeRegions"
       :can-undo="store.canUndo" :can-redo="store.canRedo" :undo="store.undo" :redo="store.redo"
       @update:depth="store.setComponentReliefDefaultDepth"
       @update:regions="store.setComponentReliefRegions" @interaction-start="store.beginParameterInteraction"
@@ -160,6 +182,8 @@ watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.a
 .entry-state.state-pending { color: var(--text-secondary); }
 .entry-state.state-ready { color: var(--interaction-ink); }
 .relief-entry { --button-press-scale: .99; display: flex; align-items: center; gap: 11px; width: 100%; min-height: 76px; margin-top: 9px; padding: 13px 12px; border: 1px solid color-mix(in srgb, var(--interaction-border) 28%, var(--surface-line)); border-radius: var(--radius-popover); corner-shape: var(--corner-shape); background: color-mix(in srgb, var(--interaction-border) 4%, var(--surface-raised)); color: var(--text-default); font: inherit; text-align: start; cursor: pointer; transition: var(--control-transition); }
+.relief-entry:disabled { cursor: default; border-color: var(--surface-line); background: var(--surface-raised); }
+.relief-entry:disabled .entry-art { background: var(--surface-well); color: var(--text-secondary); }
 .relief-entry:focus-visible { outline: 2px solid var(--interaction-border); outline-offset: -1px; }
 .entry-art { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 44px; border-radius: var(--radius-control); background: color-mix(in srgb, var(--interaction-border) 9%, var(--surface-raised)); color: var(--interaction-ink); }
 .entry-art svg { overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
@@ -179,7 +203,7 @@ watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.a
 .is-enabled .entry-thumb { transform: translateX(14px); background: var(--surface-raised); color: var(--interaction-ink); }
 .is-enabled .entry-thumb svg { opacity: 1; }
 @media (hover: hover) and (pointer: fine) {
-  .relief-entry:hover { border-color: var(--interaction-border); background: color-mix(in srgb, var(--interaction-border) 10%, var(--surface-raised)); }
+  .relief-entry:hover:not(:disabled) { border-color: var(--interaction-border); background: color-mix(in srgb, var(--interaction-border) 10%, var(--surface-raised)); }
 }
 .relief-settings { display: flex; flex-direction: column; gap: 10px; padding-top: 15px; }
 .side-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }

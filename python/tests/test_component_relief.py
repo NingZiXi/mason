@@ -77,6 +77,91 @@ def c_slot_ring():
 
 
 class ComponentReliefTests(unittest.TestCase):
+    def test_overhang_opens_at_the_top_but_retains_the_blind_floor(self):
+        for side, direction in (("top", 1), ("bottom", -1)):
+            with self.subTest(side=side):
+                raw = params(jig_print_side=side, component_relief_regions=[
+                    region(y=-14, width=10, height=8, overhang=True),
+                ])
+                self.assertEqual(jg.validate_component_relief(raw), {"valid": True})
+                part = jg.build_insert(raw)
+                self.assertTrue(part.is_valid)
+                self.assertEqual(len(part.solids()), 1)
+                self.assertFalse(inside(part, 0, -17 * direction, 7.5))
+                self.assertFalse(inside(part, 0, -17 * direction, 4))
+                self.assertFalse(inside(part, 0, -12 * direction, 4))
+                self.assertTrue(inside(part, 0, -17 * direction, 3.3))
+                self.assertTrue(inside(part, 7, -17 * direction, 7.5))
+
+    def test_round_overhang_uses_the_same_open_blind_slot_in_stl_and_step(self):
+        raw = params(component_relief_regions=[
+            region(x=18.5, y=0, shape="circle", width=8, height=8, overhang=True),
+        ])
+        self._assert_roundtrip_floors(raw, [(21.8, .31, 3.4), (24.0, .31, 8), (17, .31, 3.4)])
+
+    def test_ordinary_relief_at_board_edge_still_clips(self):
+        raw = params(component_relief_regions=[region(y=-14, width=10, height=8)])
+        part = jg.build_insert(raw)
+        self.assertFalse(inside(part, 0, -12, 4))
+        self.assertTrue(inside(part, 0, -17, 7.5))
+        self.assertTrue(inside(part, 0, -17, 4))
+
+    def test_overhang_rejects_a_cut_that_cannot_be_loaded(self):
+        cases = (
+            (region(overhang=True), "does not cross the board"),
+            (region(y=-17, height=2, overhang=True), "lies wholly outside the board"),
+            (region(y=-14, width=10, height=8, through=True, overhang=True), "cuts through the tray"),
+            (region(y=-16, width=10, height=15, overhang=True), "extends beyond the B frame window"),
+        )
+        for shape, label in cases:
+            with self.subTest(label=label):
+                self.assertFalse(jg.validate_component_relief(params(component_relief_regions=[shape]))["valid"])
+
+    def test_polygon_can_cover_a_concave_edge_inside_the_board_bounds(self):
+        outline = [[-20, -15], [20, -15], [20, 0], [0, 0], [0, 15], [-20, 15]]
+        edge = polygon_region(points=[[-2, 2], [5, 2], [5, 7], [2, 7], [2, 10], [-2, 10]],
+                              overhang=True)
+        raw = params(pcb_outline_points=outline, component_relief_regions=[edge])
+        self.assertTrue(jg.validate_component_relief(raw)["valid"])
+        part = jg.build_insert(raw)
+        self.assertFalse(inside(part, 4, 5, 7.5))
+        self.assertTrue(inside(part, 4, 9, 7.5))  # outside concave relief shape
+
+    def test_an_inner_board_cutout_is_not_an_external_edge(self):
+        hole = [[-4, -4], [4, -4], [4, 4], [-4, 4]]
+        raw = params(pcb_outline_holes=[hole], component_relief_regions=[
+            region(width=12, height=6, overhang=True),
+        ])
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+
+    def test_overhang_preserves_locating_wall_even_if_the_board_has_other_support(self):
+        raw = params(component_relief_regions=[region(y=-14, width=44, height=8, overhang=True)])
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+
+    def test_remaining_corner_arcs_do_not_locate_a_board_that_can_slide(self):
+        # The clearance rounds the slot corners. A notch the full width of the
+        # board can still leave projected wall length there, but the PCB slides.
+        raw = params(component_relief_regions=[region(y=-14, width=40, height=9, overhang=True)])
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+
+    def test_overhang_rejects_a_plan_with_only_slivers_of_board_support(self):
+        raw = params(component_relief_regions=[region("middle", width=39.9, height=30),
+                                               region("edge", y=-14, width=10, height=8, overhang=True)])
+        self.assertFalse(jg.validate_component_relief(raw)["valid"])
+
+    def test_merging_keeps_overhang_cut_style_and_leaves_ordinary_regions_separate(self):
+        raw = params(component_relief_regions=[
+            region("left", x=-4, y=-14, width=4, height=7, overhang=True),
+            region("right", x=4, y=-14, width=4, height=7, overhang=True),
+            region("inside", x=0, y=-7, width=4, height=4),
+        ])
+        result = jg.merge_component_relief(raw, selected_ids=["left", "right", "inside"])
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["merged"], 1)
+        self.assertTrue(result["regions"][0]["overhang"])
+        self.assertEqual(result["regions"][0]["width"], 12)
+        self.assertEqual(result["regions"][1], raw["component_relief_regions"][2])
+
     def test_retraced_board_cutout_keeps_both_repaired_holes(self):
         # A closed internal Gerber contour with a retraced bridge passes the
         # outline parser, then repairs to two separate square cutouts.

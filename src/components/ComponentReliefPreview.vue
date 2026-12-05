@@ -2,7 +2,7 @@
 import { computed, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { reliefDepthRange, reliefRegionDepth, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
-import { fitReliefView, reliefEditorBounds } from '../lib/component-relief-editor';
+import { fitReliefView, reliefAreaBounds, reliefEditorBounds } from '../lib/component-relief-editor';
 
 const props = defineProps<{
   regions: ComponentReliefRegion[];
@@ -19,7 +19,7 @@ const id = useId();
 const clipId = `${id}-relief-preview`;
 const bounds = computed(() => reliefEditorBounds(props.outline, props.width, props.height));
 const viewBox = computed(() => {
-  const view = fitReliefView(bounds.value, props.printSide);
+  const view = fitReliefView(reliefAreaBounds(bounds.value, props.regions), props.printSide);
   return `${view.x} ${view.y} ${view.width} ${view.height}`;
 });
 const path = (ring: readonly (readonly [number, number])[]) => ring.length >= 3
@@ -53,12 +53,12 @@ const opacity = (region: ComponentReliefRegion) => {
         <defs><clipPath :id="clipId"><path :d="boardPath" clip-rule="evenodd" /></clipPath></defs>
         <g :transform="`scale(1, ${printSide === 'top' ? -1 : 1})`">
           <path :d="boardPath" class="preview-board" />
-          <g :clip-path="`url(#${clipId})`">
-            <g v-for="region in regions" :key="region.id" class="preview-region" :class="{ 'is-through': region.through }" :fill-opacity="opacity(region)">
-              <ellipse v-if="region.shape === 'circle'" :cx="region.x" :cy="region.y" :rx="region.width / 2" :ry="region.height / 2" />
-              <path v-else-if="region.shape === 'polygon'" :d="path(region.points ?? [])" />
-              <rect v-else :x="region.x - region.width / 2" :y="region.y - region.height / 2" :width="region.width" :height="region.height" />
-            </g>
+          <g v-for="region in regions" :key="region.id" class="preview-region"
+            :class="{ 'is-through': region.through, 'is-overhang': region.overhang }"
+            :clip-path="region.overhang ? undefined : `url(#${clipId})`" :fill-opacity="opacity(region)">
+            <ellipse v-if="region.shape === 'circle'" :cx="region.x" :cy="region.y" :rx="region.width / 2" :ry="region.height / 2" />
+            <path v-else-if="region.shape === 'polygon'" :d="path(region.points ?? [])" />
+            <rect v-else :x="region.x - region.width / 2" :y="region.y - region.height / 2" :width="region.width" :height="region.height" />
           </g>
         </g>
       </svg>
@@ -116,4 +116,5 @@ const opacity = (region: ComponentReliefRegion) => {
 @media (hover: hover) and (pointer: fine) {
   .relief-preview:hover .preview-chevron { translate: 3px 0; }
 }
+.preview-region.is-overhang { stroke-dasharray: 2 2; }
 </style>

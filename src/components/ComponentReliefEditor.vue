@@ -6,7 +6,7 @@ import { MAX_RELIEF_REGIONS, MAX_RELIEF_VERTICES, reliefRegionDepth,
   type ComponentReliefMergeResult, type ComponentReliefRegion } from '../lib/component-relief';
 import type { PadPolygon } from '../lib/gerber/pads';
 import { canAppendReliefVertex, clampReliefPoint, createReliefPolygon, drawReliefRegion, fitReliefView, isValidReliefPolygon,
-  moveReliefRegion, reliefDepthLabelLayout, reliefDepthOpacity, reliefEditorBounds, reliefHandleSize, reliefRegionIntersectsBoard, reliefRegionsInMarquee, reliefScreenPoint, resizeReliefRegion,
+  moveReliefRegion, reliefAreaBounds, reliefDepthLabelLayout, reliefDepthOpacity, reliefEditorBounds, reliefHandleSize, reliefRegionCrossesBoardEdge, reliefRegionIntersectsBoard, reliefRegionsInMarquee, reliefScreenPoint, resizeReliefRegion,
   updateReliefDimensions, updateReliefVertex, zoomReliefView,
   type ReliefCorner, type ReliefLabelBox, type ReliefPoint, type ReliefView } from '../lib/component-relief-editor';
 import { generateAutomaticRelief } from '../lib/component-relief-auto';
@@ -25,8 +25,11 @@ const props = defineProps<{
   printSide: 'top' | 'bottom';
   width: number;
   height: number;
+  traySize?: number;
   depth: number;
   ejectHoleEnabled: boolean;
+  /** Board/material inputs beyond the editor's displayed outline and regions. */
+  validationContext?: string;
   validateRegions: (regions: ComponentReliefRegion[]) => Promise<{ valid: boolean; error?: string }>;
   mergeRegions: (regions: ComponentReliefRegion[], gap: number, selectedIds: string[]) => Promise<ComponentReliefMergeResult>;
   canUndo?: boolean;
@@ -67,11 +70,15 @@ watch(svg, element => {
 }, { flush: 'post' });
 type Tool = 'select' | 'rect' | 'circle' | 'polygon';
 const tool = ref<Tool>('rect');
+const edgeMode = ref(false);
+const edgeChecking = ref(false);
+const edgeError = ref<string | null>(null);
 const selectedIds = shallowRef<ReadonlySet<string>>(new Set());
 const selectedId = computed(() => selectedIds.value.size === 1 ? [...selectedIds.value][0] : null);
 const selectionCount = computed(() => selectedIds.value.size);
 function setSelection(ids: Iterable<string>) { selectedIds.value = new Set(ids); }
 const draft = shallowRef<ComponentReliefRegion | null>(null);
+const pendingDraft = shallowRef<ComponentReliefRegion | null>(null);
 const marquee = shallowRef<{ start: ReliefPoint; end: ReliefPoint } | null>(null);
 const marqueeBox = computed(() => marquee.value ? {
   x: Math.min(marquee.value.start.x, marquee.value.end.x), y: Math.min(marquee.value.start.y, marquee.value.end.y),
@@ -82,8 +89,8 @@ const polygonPoints = shallowRef<Array<[number, number]>>([]);
 const polygonHover = shallowRef<ReliefPoint | null>(null);
 const historyPending = ref(false);
 const historyAvailable = computed(() => Boolean(props.undo && props.redo));
-const canUndoHere = computed(() => !historyPending.value && Boolean(gestureKind.value || polygonPoints.value.length || props.canUndo));
-const canRedoHere = computed(() => !historyPending.value && !gestureKind.value && !polygonPoints.value.length && Boolean(props.canRedo));
+const canUndoHere = computed(() => !historyPending.value && Boolean(edgeChecking.value || gestureKind.value || polygonPoints.value.length || props.canUndo));
+const canRedoHere = computed(() => !historyPending.value && !edgeChecking.value && !gestureKind.value && !polygonPoints.value.length && Boolean(props.canRedo));
 const invalidPolygon = ref(false);
 const vertexLimitReached = ref(false);
 const allowance = ref(0.6);
@@ -95,13 +102,23 @@ const merging = ref(false);
 const mergeStatus = ref<'done' | 'unchanged' | 'invalid' | 'error' | ''>('');
 const mergedCount = ref(0);
 const skippedCount = ref(0);
-const asyncBusy = computed(() => autoValidating.value || merging.value);
+const asyncBusy = computed(() => autoValidating.value || merging.value || edgeChecking.value);
 let validationSequence = 0;
 let disposed = false;
-// Both batch actions share a sequence so a manual edit invalidates either result.
-function invalidateAutomatic() { ++validationSequence; autoValidating.value = false; merging.value = false; }
+// Every edit shares the same lifetime; a newer action invalidates an older result.
+function invalidateAutomatic() {
+  ++validationSequence; autoValidating.value = false; merging.value = false; edgeChecking.value = false;
+  pendingDraft.value = null;
+}
 const bounds = computed(() => reliefEditorBounds(props.outline, props.width, props.height));
-const fitView = computed(() => fitReliefView(bounds.value, props.printSide));
+// Keep the first view close to the PCB, but allow panning farther out on a
+// wide tray. Only the engine determines the actual frame and slot boundaries.
+const exteriorBounds = computed(() => reliefAreaBounds(bounds.value, props.regions, Math.max(20, props.traySize ?? 0)));
+const drawBounds = computed(() => edgeMode.value ? exteriorBounds.value : bounds.value);
+const fitView = computed(() => fitReliefView(reliefAreaBounds(bounds.value, props.regions, edgeMode.value ? 20 : 0), props.printSide));
+function editBounds(region?: ComponentReliefRegion) {
+  return region?.overhang || edgeMode.value && !region?.through ? exteriorBounds.value : bounds.value;
+}
 const view = shallowRef<ReliefView>(fitView.value);
 const viewBox = computed(() => `${view.value.x} ${view.value.y} ${view.value.width} ${view.value.height}`);
 const zoom = computed(() => Math.round(fitView.value.width / view.value.width * 100));
@@ -112,8 +129,18 @@ const displayed = computed(() => draft.value
     ? props.regions.map(region => region.id === draft.value!.id ? draft.value! : region)
     : [...props.regions, draft.value]
   : props.regions);
+// A candidate remains visible during preflight but cannot be selected or used
+// as the starting point of another edit until the engine accepts it.
+const painted = computed(() => {
+  const pending = pendingDraft.value;
+  if (!pending) return displayed.value;
+  return displayed.value.some(region => region.id === pending.id)
+    ? displayed.value.map(region => region.id === pending.id ? pending : region) : [...displayed.value, pending];
+});
 const selected = computed(() => displayed.value.find(region => region.id === selectedId.value) ?? null);
+const selectedBounds = computed(() => editBounds(selected.value ?? undefined));
 const selectedRegions = computed(() => displayed.value.filter(region => selectedIds.value.has(region.id)));
+const hasSelectedOverhang = computed(() => selectedRegions.value.some(region => region.overhang));
 const selectedCutMode = computed(() => {
   const regions = selectedRegions.value;
   if (!regions.length) return null;
@@ -134,7 +161,7 @@ const intersectsBoard = (region: ComponentReliefRegion) => reliefRegionIntersect
 const handleSize = computed(() => reliefHandleSize(view.value, viewport.value.width, viewport.value.height));
 const canvasLabels = computed(() => {
   const occupied: ReliefLabelBox[] = [];
-  return displayed.value.map((region, index) => {
+  return painted.value.map((region, index) => {
     const center = reliefScreenPoint(region, props.printSide), visible = view.value;
     const inView = center.x + region.width / 2 >= visible.x && center.x - region.width / 2 <= visible.x + visible.width
       && center.y + region.height / 2 >= visible.y && center.y - region.height / 2 <= visible.y + visible.height;
@@ -204,7 +231,7 @@ const cloneRegion = (region: ComponentReliefRegion): ComponentReliefRegion => ({
   ...(region.points ? { points: region.points.map(([x, y]) => [x, y] as [number, number]) } : {}) });
 const newRegionId = () => `relief-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 function clearNotices() {
-  invalidPlacement.value = false; invalidPolygon.value = false; vertexLimitReached.value = false;
+  invalidPlacement.value = false; invalidPolygon.value = false; vertexLimitReached.value = false; edgeError.value = null;
   autoStatus.value = ''; autoLimited.value = false; mergeStatus.value = ''; mergedCount.value = 0; skippedCount.value = 0;
 }
 function cancelPolygon() { polygonPoints.value = []; polygonHover.value = null; vertexLimitReached.value = false; }
@@ -213,18 +240,55 @@ function commitRegions(regions: ComponentReliefRegion[]) {
   emit('update:regions', regions);
   void nextTick(() => emit('interaction-end'));
 }
+/** Shape decisions stay local during dragging. Preflight runs only before a
+ * persisted edit that introduces, changes or removes a cross-edge cut. */
+function normalizedEdge(region: ComponentReliefRegion, allowed: boolean) {
+  if (allowed && !region.through && reliefRegionCrossesBoardEdge(region, props.outline, props.width, props.height)) {
+    return { ...region, overhang: true };
+  }
+  if (!region.overhang) return region;
+  const next = { ...region };
+  delete next.overhang;
+  return next;
+}
+async function validateEdgeCommit(regions: ComponentReliefRegion[], apply: () => void, preview?: ComponentReliefRegion) {
+  const sequence = ++validationSequence;
+  edgeChecking.value = true;
+  pendingDraft.value = preview ?? null;
+  edgeError.value = null;
+  try {
+    const result = await props.validateRegions(regions.map(cloneRegion));
+    if (disposed || !props.modelValue || sequence !== validationSequence) return;
+    if (!result.valid) { edgeError.value = result.error?.trim() || t('relief.overhangFailed'); return; }
+    apply();
+  } catch (error) {
+    if (!disposed && props.modelValue && sequence === validationSequence) {
+      edgeError.value = (error instanceof Error ? error.message.trim() : typeof error === 'string' ? error.trim() : '')
+        || t('relief.overhangFailed');
+    }
+  } finally {
+    if (sequence === validationSequence) { edgeChecking.value = false; pendingDraft.value = null; }
+  }
+}
+
 function finishPolygon() {
-  if (tool.value !== 'polygon' || !polygonPoints.value.length || gesture) return;
+  if (tool.value !== 'polygon' || !polygonPoints.value.length || gesture || edgeChecking.value) return;
   invalidateAutomatic();
-  const region = createReliefPolygon(polygonPoints.value, newRegionId(), props.depth);
-  invalidPolygon.value = !region;
-  if (!region) return;
+  const polygon = createReliefPolygon(polygonPoints.value, newRegionId(), props.depth);
+  invalidPolygon.value = !polygon;
+  if (!polygon) return;
+  const region = normalizedEdge(polygon, edgeMode.value);
   invalidPlacement.value = !intersectsBoard(region);
   if (invalidPlacement.value || limitReached.value) return;
-  cancelPolygon();
-  setSelection([region.id]);
-  tool.value = 'select';
-  commitRegions([...props.regions, region]);
+  const regions = [...props.regions, region];
+  const apply = () => {
+    cancelPolygon();
+    tool.value = 'select';
+    commitRegions(regions);
+    setSelection([region.id]);
+  };
+  if (region.overhang) void validateEdgeCommit(regions, apply, region);
+  else apply();
 }
 function appendPolygonVertex(point: ReliefPoint) {
   const first = polygonPoints.value[0];
@@ -326,26 +390,31 @@ const canonicalPoint = (point: ReliefPoint) => reliefScreenPoint(point, props.pr
 
 function pointerDown(event: PointerEvent) {
   if (gesture || ![0, 2].includes(event.button) || !svg.value || event.isPrimary === false) return;
-  if (event.button !== 2) invalidateAutomatic();
+  if (event.button === 0 && edgeChecking.value) return;
   const matrix = svg.value.getScreenCTM()?.inverse();
   const start = matrix ? worldPoint(event, matrix) : null;
   if (!matrix || !start) return;
   event.preventDefault();
-  clearNotices();
   svg.value.focus({ preventScroll: true });
+  // Moving focus off a number field can start preflight in this same handler.
+  if (event.button === 0) {
+    if (edgeChecking.value) return;
+    invalidateAutomatic();
+    clearNotices();
+  }
   const base = { pointerId: event.pointerId, matrix, start, moved: false };
   if (event.button === 2) {
     gesture = { ...base, kind: 'pan', view: { ...view.value } };
   } else if (tool.value === 'polygon') {
     if (limitReached.value) return;
-    const canonical = canonicalPoint(start), b = bounds.value;
+    const canonical = canonicalPoint(start), b = drawBounds.value;
     if (canonical.x < b.minX || canonical.x > b.maxX || canonical.y < b.minY || canonical.y > b.maxY) return;
     appendPolygonVertex(canonical);
     return;
   } else if (tool.value !== 'select') {
     if (limitReached.value) return;
     const canonical = canonicalPoint(start);
-    const b = bounds.value;
+    const b = drawBounds.value;
     if (canonical.x < b.minX || canonical.x > b.maxX || canonical.y < b.minY || canonical.y > b.maxY) return;
     gesture = { ...base, kind: 'draw', shape: tool.value, id: newRegionId() };
     emit('interaction-start');
@@ -397,11 +466,17 @@ function updateGesture(point: ReliefPoint) {
     }
     return;
   }
-  if (active.kind === 'draw') draft.value = drawReliefRegion(active.shape, start, end, bounds.value, active.id, props.depth);
-  else if (active.kind === 'move') draft.value = moveReliefRegion(active.region,
-    { x: end.x - start.x, y: end.y - start.y }, bounds.value);
-  else if (active.kind === 'vertex') draft.value = updateReliefVertex(active.region, active.index, end, bounds.value);
-  else draft.value = resizeReliefRegion(active.region, active.corner, clampReliefPoint(end, bounds.value), bounds.value);
+  const limit = active.kind === 'draw' ? drawBounds.value : editBounds(active.region);
+  if (active.kind === 'draw') {
+    const region = drawReliefRegion(active.shape, start, end, limit, active.id, props.depth);
+    // Keep the full drag ghost visible. Check the final ellipse/outline once at release.
+    draft.value = region && edgeMode.value ? { ...region, overhang: true } : region;
+  } else {
+    const region = active.kind === 'move' ? moveReliefRegion(active.region, { x: end.x - start.x, y: end.y - start.y }, limit)
+      : active.kind === 'vertex' ? updateReliefVertex(active.region, active.index, end, limit)
+        : resizeReliefRegion(active.region, active.corner, clampReliefPoint(end, limit), limit);
+    draft.value = limit === exteriorBounds.value ? { ...region, overhang: true } : region;
+  }
 }
 
 function flushPoint() {
@@ -409,7 +484,7 @@ function flushPoint() {
   frame = 0;
   if (pendingPoint) {
     if (gesture) updateGesture(pendingPoint);
-    else if (tool.value === 'polygon' && polygonPoints.value.length) polygonHover.value = clampReliefPoint(canonicalPoint(pendingPoint), bounds.value);
+    else if (tool.value === 'polygon' && polygonPoints.value.length) polygonHover.value = clampReliefPoint(canonicalPoint(pendingPoint), drawBounds.value);
   }
   pendingPoint = null;
 }
@@ -439,12 +514,25 @@ function endGesture(cancel = false, event?: PointerEvent) {
   if (!cancel && region && active.moved && region.shape === 'polygon' && !isValidReliefPolygon(region.points ?? [])) invalidPolygon.value = true;
   else if (!cancel && region && active.moved && !intersectsBoard(region)) invalidPlacement.value = true;
   else if (!cancel && region && active.moved) {
-    const exists = props.regions.some(item => item.id === region.id);
-    if (exists || props.regions.length < MAX_REGIONS) {
-      const changed = !exists || JSON.stringify(region) !== JSON.stringify(props.regions.find(item => item.id === region.id));
-      if (changed) emit('update:regions', exists ? props.regions.map(item => item.id === region.id ? region : item) : [...props.regions, region]);
-      setSelection([region.id]);
-      if (active.kind === 'draw') tool.value = 'select';
+    const existing = props.regions.find(item => item.id === region.id);
+    if (existing || props.regions.length < MAX_REGIONS) {
+      const final = normalizedEdge(region, !!region.overhang);
+      const changed = !existing || JSON.stringify(final) !== JSON.stringify(existing);
+      const select = () => {
+        setSelection([region.id]);
+        if (active.kind === 'draw') tool.value = 'select';
+      };
+      if (changed) {
+        const regions = existing ? props.regions.map(item => item.id === region.id ? final : item) : [...props.regions, final];
+        if (final.overhang || existing?.overhang) {
+          // End the pointer's history group now; group the validated edit only when it commits.
+          void nextTick(() => emit('interaction-end'));
+          void validateEdgeCommit(regions, () => { commitRegions(regions); select(); }, final);
+          return;
+        }
+        emit('update:regions', regions);
+      }
+      select();
     }
   }
   void nextTick(() => emit('interaction-end'));
@@ -458,8 +546,14 @@ function wheel(event: WheelEvent) {
   const point = worldPoint(event);
   if (point && !gesture) zoomBy(Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * 0.002), point);
 }
+function toggleOverhang() {
+  invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices();
+  edgeMode.value = !edgeMode.value;
+  fit();
+}
 function chooseTool(value: Tool) { invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); tool.value = value; }
 function chooseRegion(id: string, event?: MouseEvent) {
+  if (edgeChecking.value) return;
   invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); tool.value = 'select';
   if (event?.shiftKey || event?.ctrlKey || event?.metaKey) {
     const next = new Set(selectedIds.value);
@@ -468,10 +562,14 @@ function chooseRegion(id: string, event?: MouseEvent) {
   } else setSelection([id]);
 }
 function selectAll() {
+  if (edgeChecking.value) return;
   invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); tool.value = 'select';
   setSelection(props.regions.map(region => region.id));
 }
-function clearSelection() { invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); setSelection([]); }
+function clearSelection() {
+  if (edgeChecking.value) return;
+  invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); setSelection([]);
+}
 function updateDefaultDepth(value: number | undefined) {
   if (value === undefined || !Number.isFinite(value) || value < 0.5 || value > 20 || value === props.depth) return;
   invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices();
@@ -486,7 +584,9 @@ function updateEjectHoleEnabled(enabled: boolean | string | number) {
 }
 function updateNumber(key: 'x' | 'y' | 'width' | 'height', value: number | undefined) {
   if (!selected.value || value === undefined || !Number.isFinite(value)) return;
-  const region = updateReliefDimensions(selected.value, { [key]: value }, bounds.value);
+  const original = selected.value;
+  const region = normalizedEdge(updateReliefDimensions(original, { [key]: value }, selectedBounds.value),
+    !!original.overhang || edgeMode.value);
   // Number fields may emit their current or clamped value when blurred. This
   // is not an edit and must not cancel a pending automatic support check.
   if (JSON.stringify(region) === JSON.stringify(selected.value)) return;
@@ -497,7 +597,9 @@ function updateNumber(key: 'x' | 'y' | 'width' | 'height', value: number | undef
   invalidateAutomatic();
   endGesture(true);
   clearNotices();
-  commitRegions(props.regions.map(item => item.id === region.id ? region : item));
+  const regions = props.regions.map(item => item.id === region.id ? region : item);
+  if (region.overhang || original.overhang) void validateEdgeCommit(regions, () => commitRegions(regions), region);
+  else commitRegions(regions);
 }
 function updateSelectedDepth(value: number | undefined) {
   if (!selectedRegions.value.length || selectedCutMode.value !== false || value === undefined || !Number.isFinite(value) || value < 0.5 || value > 20
@@ -508,11 +610,15 @@ function updateSelectedDepth(value: number | undefined) {
   clearNotices();
   const changed = new Set(props.regions.filter(region => ids.has(region.id) && reliefRegionDepth(region, props.depth) !== value).map(region => region.id));
   const regions = props.regions.map(region => ids.has(region.id) ? { ...cloneRegion(region), depth: value } : region);
-  commitRegions(regions);
-  emphasizeRegions(regions.filter(region => changed.has(region.id)));
+  const apply = () => {
+    commitRegions(regions);
+    emphasizeRegions(regions.filter(region => changed.has(region.id)));
+  };
+  if (regions.some(region => changed.has(region.id) && region.overhang)) void validateEdgeCommit(regions, apply);
+  else apply();
 }
 function updateSelectedCutMode(through: boolean) {
-  if (!selectedRegions.value.length || selectedCutMode.value === through) return;
+  if (!selectedRegions.value.length || selectedCutMode.value === through || through && hasSelectedOverhang.value) return;
   invalidateAutomatic();
   const ids = new Set(selectedIds.value);
   endGesture(true);
@@ -533,7 +639,9 @@ function removeSelected() {
 async function applyHistory(action: 'undo' | 'redo') {
   if (!historyAvailable.value || disposed || !props.modelValue || historyPending.value
     || !(action === 'undo' ? canUndoHere.value : canRedoHere.value)) return;
+  const undoPendingEdge = action === 'undo' && edgeChecking.value;
   invalidateAutomatic();
+  if (undoPendingEdge) { clearNotices(); return; }
   if (action === 'undo' && gesture) { endGesture(true); clearNotices(); return; }
   if (action === 'undo' && polygonPoints.value.length) {
     polygonPoints.value = polygonPoints.value.slice(0, -1);
@@ -552,11 +660,13 @@ function onKeydown(event: KeyboardEvent) {
     event.preventDefault(); event.stopPropagation();
     void applyHistory(historyAction);
   }
-  else if (event.key === 'Escape' && (gesture || polygonPoints.value.length)) { event.preventDefault(); event.stopPropagation(); endGesture(true); cancelPolygon(); }
+  else if (event.key === 'Escape' && (gesture || polygonPoints.value.length || edgeChecking.value)) {
+    event.preventDefault(); event.stopPropagation(); invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices();
+  }
   else if (event.target === svg.value && tool.value === 'polygon' && polygonPoints.value.length && event.key === 'Enter') {
     event.preventDefault(); event.stopPropagation(); finishPolygon();
   } else if (event.target === svg.value && tool.value === 'polygon' && polygonPoints.value.length && event.key === 'Backspace') {
-    event.preventDefault(); polygonPoints.value = polygonPoints.value.slice(0, -1); clearNotices();
+    event.preventDefault(); invalidateAutomatic(); polygonPoints.value = polygonPoints.value.slice(0, -1); clearNotices();
     if (!polygonPoints.value.length) polygonHover.value = null;
   }
   else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && event.target === svg.value) {
@@ -584,6 +694,7 @@ watch(() => props.modelValue, async open => {
   cancelPolygon();
   syncListeners(open);
   if (open) {
+    edgeMode.value = false;
     setSelection([]);
     clearNotices();
     tool.value = props.regions.length ? 'select' : 'rect';
@@ -594,7 +705,7 @@ watch(() => props.modelValue, async open => {
 watch(() => [props.outline, props.holes, props.width, props.height, props.printSide, props.pads], () => {
   clearRegionFeedback(); invalidateAutomatic(); endGesture(true); cancelPolygon(); setSelection([]); clearNotices(); fit();
 }, { flush: 'sync' });
-watch(() => [props.depth, props.ejectHoleEnabled], () => { clearRegionFeedback(); invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); }, { flush: 'sync' });
+watch(() => [props.depth, props.ejectHoleEnabled, props.validationContext], () => { clearRegionFeedback(); invalidateAutomatic(); endGesture(true); cancelPolygon(); clearNotices(); }, { flush: 'sync' });
 watch(() => props.regions, regions => {
   const current = new Map(regions.map(region => [region.id, region]));
   feedbackAnimations.forEach(({ animation, snapshot }, id) => {
@@ -636,6 +747,11 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
             <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="m3 4 7-2 3 7-5 4-6-3z" /><circle cx="3" cy="4" r="1" /></svg>{{ t('relief.polygonTool') }}
           </button>
         </div>
+        <button type="button" class="overhang-toggle" :aria-pressed="edgeMode" :aria-label="t('relief.overhang')"
+          v-app-tooltip="t('relief.overhangHint')" @click="toggleOverhang">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2 3h8v10H2zM6 6h8v4H6z" /></svg>
+          {{ t('relief.overhang') }}
+        </button>
         <div class="zoom-tools">
           <template v-if="historyAvailable">
             <button type="button" class="editor-history-button" :disabled="!canUndoHere" v-app-tooltip="t('history.undoHint')"
@@ -715,13 +831,14 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
               <g :clip-path="`url(#${boardClipId})`">
                 <rect :x="bounds.minX" :y="bounds.minY" :width="bounds.maxX - bounds.minX" :height="bounds.maxY - bounds.minY"
                   class="pad-guide" :mask="`url(#${padMaskId})`" />
-                <g v-for="region in displayed" :key="region.id" :data-relief-id="region.id"
-                  class="relief-region" :class="{ selected: selectedIds.has(region.id), draft: draft?.id === region.id, through: region.through }"
-                  :style="{ '--relief-depth-opacity': reliefDepthOpacity(region, depth) }">
-                  <ellipse v-if="region.shape === 'circle'" :cx="region.x" :cy="region.y" :rx="region.width / 2" :ry="region.height / 2" />
-                  <path v-else-if="region.shape === 'polygon'" :d="ringPath(region.points ?? [])" />
-                  <rect v-else :x="region.x - region.width / 2" :y="region.y - region.height / 2" :width="region.width" :height="region.height" />
-                </g>
+              </g>
+              <g v-for="region in painted" :key="region.id" :data-relief-id="region.id"
+                class="relief-region" :class="{ selected: selectedIds.has(region.id), draft: draft?.id === region.id || pendingDraft?.id === region.id, through: region.through, 'is-overhang': region.overhang, 'is-checking': pendingDraft?.id === region.id }"
+                :clip-path="region.overhang ? undefined : `url(#${boardClipId})`"
+                :style="{ '--relief-depth-opacity': reliefDepthOpacity(region, depth) }">
+                <ellipse v-if="region.shape === 'circle'" :cx="region.x" :cy="region.y" :rx="region.width / 2" :ry="region.height / 2" />
+                <path v-else-if="region.shape === 'polygon'" :d="ringPath(region.points ?? [])" />
+                <rect v-else :x="region.x - region.width / 2" :y="region.y - region.height / 2" :width="region.width" :height="region.height" />
               </g>
               <g v-if="selected && tool === 'select'" class="selection-handles">
                 <rect class="region-bounds" :x="selected.x - selected.width / 2" :y="selected.y - selected.height / 2"
@@ -756,7 +873,11 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
               </g>
             </g>
           </svg>
-          <div class="canvas-feedback" :class="{ 'is-visible': autoStatus || autoLimited || mergeStatus }" role="status" aria-live="polite">
+          <div class="canvas-feedback" :class="{ 'is-visible': autoStatus || autoLimited || mergeStatus || edgeChecking || edgeError }" role="status" aria-live="polite">
+            <div v-if="edgeChecking || edgeError" class="generation-result" :class="{ warning: edgeError }">
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 4.5v4M8 11v.1" /></svg>
+              <span>{{ edgeError || t('relief.overhangChecking') }}</span>
+            </div>
             <div v-if="autoStatus || autoLimited" class="generation-result" :class="{ warning: autoStatus === 'invalid' || autoStatus === 'error' }">
               <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path v-if="autoStatus === 'invalid' || autoStatus === 'error'" d="M8 4.5v4M8 11v.1" /><path v-else d="m5 8 2 2 4-4" /></svg>
               <span><span v-if="autoStatus">{{ t(autoStatus === 'added' ? 'relief.autoAdded' : autoStatus === 'noPads' ? 'relief.autoNoPads' : autoStatus === 'invalid' ? 'relief.autoSupportWarning' : autoStatus === 'error' ? 'relief.autoFailed' : 'relief.autoNoNew', { n: autoAdded }) }}</span><span v-if="autoLimited"> {{ t('relief.autoLimit') }}</span></span>
@@ -766,11 +887,12 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
               <span>{{ t(mergeStatus === 'done' ? 'relief.mergeDone' : mergeStatus === 'invalid' ? 'relief.mergeInvalid' : mergeStatus === 'error' ? 'relief.mergeError' : 'relief.mergeUnchanged', { count: mergedCount }) }}<span v-if="skippedCount"> {{ t('relief.mergeSkipped', { count: skippedCount }) }}</span></span>
             </div>
           </div>
-          <div v-if="tool === 'polygon'" class="canvas-hint polygon-hint" aria-hidden="true">{{ t('relief.polygonHint') }}<span>{{ polygonPoints.length }} / {{ MAX_RELIEF_VERTICES }} · {{ t('relief.polygonGestures') }}</span></div>
-          <div v-else-if="!displayed.length" class="canvas-hint" aria-hidden="true">{{ t('relief.emptyHint') }}</div>
+          <div v-if="tool === 'polygon' && !pendingDraft" class="canvas-hint polygon-hint" aria-hidden="true">{{ t('relief.polygonHint') }}<span>{{ polygonPoints.length }} / {{ MAX_RELIEF_VERTICES }} · {{ t('relief.polygonGestures') }}</span></div>
+          <div v-else-if="!painted.length" class="canvas-hint" aria-hidden="true">{{ t('relief.emptyHint') }}</div>
           <div class="canvas-legend" aria-hidden="true">
             <span><i class="support-dot" />{{ t('relief.supportLegend') }}</span>
             <span><i class="relief-dot" />{{ t('relief.cutLegend') }}</span>
+            <span v-if="edgeMode || displayed.some(region => region.overhang)"><i class="overhang-dot" />{{ t('relief.overhang') }}</span>
           </div>
         </div>
         <aside class="region-properties">
@@ -781,12 +903,13 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
           <div class="properties-heading"><strong>{{ t('relief.selectionTitle') }}</strong><span class="selection-count">{{ selectionCount }}</span></div>
           <div class="selection-controls">
             <span>{{ t('relief.selectedCount', { n: selectionCount }) }}</span>
-            <button type="button" class="select-all" :disabled="!regions.length || selectionCount === regions.length" @click="selectAll">{{ t('relief.selectAll') }}</button>
-            <button type="button" class="clear-selection" :disabled="!selectionCount" @click="clearSelection">{{ t('relief.clearSelection') }}</button>
+            <button type="button" class="select-all" :disabled="edgeChecking || !regions.length || selectionCount === regions.length" @click="selectAll">{{ t('relief.selectAll') }}</button>
+            <button type="button" class="clear-selection" :disabled="edgeChecking || !selectionCount" @click="clearSelection">{{ t('relief.clearSelection') }}</button>
           </div>
           <div v-if="regions.length" class="region-list" :aria-label="t('relief.cutLegend')">
             <button v-for="(region, index) in regions" :key="region.id" type="button" :class="{ active: selectedIds.has(region.id) }"
-              :aria-label="t('relief.selectedRegion', { n: index + 1 })" :aria-pressed="selectedIds.has(region.id)" @click="chooseRegion(region.id, $event)">{{ index + 1 }}</button>
+              :aria-label="t('relief.selectedRegion', { n: index + 1 })" :aria-pressed="selectedIds.has(region.id)"
+              :disabled="edgeChecking" @click="chooseRegion(region.id, $event)">{{ index + 1 }}</button>
           </div>
           <div v-if="selectionCount" class="selected-properties">
             <div class="selected-heading"><span>{{ t(selected ? 'relief.selectedRegion' : 'relief.batchProperties', { n: selectedIndex + 1 }) }}</span><small v-if="selected">{{ t(selected.shape === 'circle' ? 'relief.circleTool' : selected.shape === 'polygon' ? 'relief.polygonTool' : 'relief.rectangleTool') }}</small></div>
@@ -797,15 +920,16 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
               <div class="cut-mode-switch" role="group" :aria-label="t('relief.cutMode')">
                 <SlidingIndicator />
                 <button type="button" :class="{ active: selectedCutMode === false }" :aria-pressed="selectedCutMode === false" @click="updateSelectedCutMode(false)">{{ t('relief.blind') }}</button>
-                <button type="button" :class="{ active: selectedCutMode === true }" :aria-pressed="selectedCutMode === true" @click="updateSelectedCutMode(true)">{{ t('relief.through') }}</button>
+                <button type="button" :class="{ active: selectedCutMode === true }" :aria-pressed="selectedCutMode === true" :disabled="hasSelectedOverhang" @click="updateSelectedCutMode(true)">{{ t('relief.through') }}</button>
               </div>
             </div>
+            <p v-if="hasSelectedOverhang" class="overhang-hint">{{ t('relief.overhangBlind') }}</p>
             <div class="property-grid">
               <template v-if="selected">
                 <label>{{ t('relief.centerX') }}<el-input-number :model-value="selected.x" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('x', value)" /></label>
                 <label>{{ t('relief.centerY') }}<el-input-number :model-value="selected.y" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('y', value)" /></label>
-                <label>{{ t(selected.shape === 'circle' ? 'relief.diameter' : 'relief.width') }}<el-input-number :model-value="selected.width" :min="0.5" :max="bounds.maxX - bounds.minX" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('width', value)" /></label>
-                <label v-if="selected.shape !== 'circle'">{{ t('relief.height') }}<el-input-number :model-value="selected.height" :min="0.5" :max="bounds.maxY - bounds.minY" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('height', value)" /></label>
+                <label>{{ t(selected.shape === 'circle' ? 'relief.diameter' : 'relief.width') }}<el-input-number :model-value="selected.width" :min="0.5" :max="selectedBounds.maxX - selectedBounds.minX" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('width', value)" /></label>
+                <label v-if="selected.shape !== 'circle'">{{ t('relief.height') }}<el-input-number :model-value="selected.height" :min="0.5" :max="selectedBounds.maxY - selectedBounds.minY" :precision="2" :step="0.5" :controls="false" size="small" @update:model-value="(value: number | undefined) => updateNumber('height', value)" /></label>
               </template>
               <div class="depth-setting">
                 <label v-if="selectedCutMode === false" class="region-depth-field" v-app-tooltip="t('relief.regionDepthHint')">{{ t('relief.regionDepth') }} <span class="depth-unit">mm</span>
@@ -847,7 +971,8 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
       </div>
       <div class="editor-bottom"><span>{{ t('relief.gestures') }}</span><span>{{ t('relief.liveHint') }}</span></div>
     </div>
-    <template #footer><button type="button" class="relief-done" @click="close">{{ t('relief.done') }}</button></template>
+    <template #footer><button type="button" class="relief-done" :aria-disabled="edgeChecking" :aria-busy="edgeChecking"
+      @click="!edgeChecking && close()">{{ t(edgeChecking ? 'relief.overhangChecking' : 'relief.done') }}</button></template>
   </el-dialog>
 </template>
 
@@ -921,6 +1046,15 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
 .relief-region:hover, .relief-region.selected { fill-opacity: calc(var(--relief-depth-opacity, .18) + .08); stroke-width: 1.6; }
 .relief-region.draft { fill-opacity: calc(var(--relief-depth-opacity, .18) + .06); }
 .relief-region.through { stroke-dasharray: 5 3; }
+.relief-region.is-overhang { stroke-dasharray: 2 2; }
+.relief-region.is-checking { pointer-events: none; stroke-opacity: .7; }
+.relief-done[aria-disabled="true"] { opacity: .7; cursor: wait; }
+.overhang-toggle { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 5px 8px; border: 1px solid var(--surface-line); border-radius: var(--radius-control); background: var(--surface-raised); color: var(--text-secondary); font: inherit; font-size: 11px; white-space: nowrap; cursor: pointer; }
+.overhang-toggle svg { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+.overhang-toggle:hover { border-color: var(--interaction-border); }
+.overhang-toggle[aria-pressed="true"] { border-color: var(--interaction-border); background: var(--surface-well); color: var(--interaction-ink); }
+.overhang-hint { margin: 0 0 10px; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }
+.canvas-legend .overhang-dot { border-style: dashed; border-color: var(--interaction-ink); }
 .marquee-selection { fill: var(--bg-brand); fill-opacity: .09; stroke: var(--interaction-ink); stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
 .selection-handles .region-bounds { fill: none; stroke: var(--interaction-ink, var(--bg-brand)); stroke-width: 1; stroke-dasharray: 4 3; opacity: .8; pointer-events: none; }
 .selection-handles .resize-handle { fill: var(--surface-raised); stroke: var(--interaction-ink, var(--bg-brand)); stroke-width: 1.5; pointer-events: all; }
@@ -957,7 +1091,8 @@ onBeforeUnmount(() => { disposed = true; clearRegionFeedback(); canvasObserver?.
 .selection-controls > button:hover:enabled { background: var(--surface-well); color: var(--text-default); }
 .region-list { display: flex; flex: 0 0 auto; align-content: flex-start; gap: 5px; flex-wrap: wrap; box-sizing: border-box; min-height: 50px; max-height: 89px; overflow-y: auto; padding: 12px 0; border-bottom: 1px solid var(--surface-line); }
 .region-list button { --button-press-scale: .92; display: grid; flex: 0 0 28px; place-items: center; box-sizing: border-box; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: var(--radius-inner); corner-shape: var(--corner-shape); background: var(--surface-well); color: var(--text-secondary); font-family: var(--font-family-metric); font-size: 11px; font-variant-numeric: tabular-nums; }
-.region-list button:hover { border-color: var(--surface-line); color: var(--interaction-ink); }
+.region-list button:hover:enabled { border-color: var(--surface-line); color: var(--interaction-ink); }
+.region-list button:disabled:not(.active) { opacity: .55; cursor: default; }
 .region-list button.active { border-color: color-mix(in srgb, var(--bg-brand) 24%, var(--surface-line)); background: var(--control-selection-surface); color: var(--interaction-ink, var(--bg-brand)); }
 .selected-properties { animation: relief-properties-arrive 180ms var(--ease-out); }
 @keyframes relief-properties-arrive { from { opacity: .35; translate: 0 3px; } to { opacity: 1; translate: 0; } }

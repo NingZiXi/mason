@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT, platterHalfXY, stencilLipMax, windowHalfXY } from '../../stores/config';
-import { clampPlan, pcbPlanPath } from '../clamp-plan';
+import { clampBoardPaths, clampPlan, pcbPlanPath } from '../clamp-plan';
 
 describe('clamp contact plan', () => {
   it('subtracts the actual window clearance rather than labelling the entire lip as grip', () => {
@@ -77,5 +77,42 @@ describe('clamp contact plan', () => {
 
   it('shows a centred board from manual dimensions before importing a Gerber', () => {
     expect(pcbPlanPath([], [], 50, 30)).toBe('M-25,-15h50v30h-50Z');
+  });
+
+  it('shows both actual tray slots in one view even when the sheet was photographed from below', () => {
+    const config = { ...DEFAULT, pcbSizeX: 50, pcbSizeY: 24, pcbOutlinePoints: [], pcbOutlineHoles: [],
+      stencilPlacementEnabled: true, stencilSharedSheet: true,
+      stencilPlacements: { top: { x: .02, y: 22.05, quarter: 2 as const, stencilFlipped: true },
+        bottom: { x: 0, y: -22.13, quarter: 2 as const, stencilFlipped: true } } };
+    const paths = clampBoardPaths(config);
+    expect(paths.map(p => p.side)).toEqual(['top', 'bottom']);
+    const yEdges = (path: string) => Array.from(path.matchAll(/,(-?[\d.]+)/g), ([, y]) => Number(y));
+    expect(Math.min(...yEdges(paths[0].path))).toBeCloseTo(10.05);
+    expect(Math.max(...yEdges(paths[1].path))).toBeCloseTo(-10.13);
+    expect(clampBoardPaths({ ...config, jigPrintSide: 'bottom' })).toEqual(paths);
+  });
+
+  it('mirrors and rotates the asymmetric back outline and its hole as one footprint', () => {
+    const outline: [number, number][] = [[-3, -2], [3, -2], [2, 3], [-3, 3]];
+    const hole: [number, number][] = [[-1, 0], [0, 1], [1, 0]];
+    const config = { ...DEFAULT, pcbOutlinePoints: outline, pcbOutlineHoles: [hole],
+      stencilPlacementEnabled: true, stencilSharedSheet: true,
+      stencilPlacements: { top: null, bottom: { x: 8, y: -4, quarter: 1 as const } } };
+    expect(clampBoardPaths(config)).toEqual([{ side: 'bottom', path: 'M6,-7L6,-1L11,-2L11,-7Z M8,-5L9,-4L8,-3Z' }]);
+    expect(clampBoardPaths({ ...config, stencilPlacements: { top: null, bottom: null } })).toEqual([]);
+    // A not-yet-located station must not alter the known board's common
+    // grip dimensions when it is selected in the sidebar.
+    const activeBottom = clampPlan({ ...config, jigPrintSide: 'bottom' });
+    expect(clampPlan({ ...config, jigPrintSide: 'top' })).toEqual(activeBottom);
+    expect(outline[0]).toEqual([-3, -2]);
+    expect(hole[1]).toEqual([0, 1]);
+  });
+
+  it('preserves the centred and offset single-slot outlines without a side label', () => {
+    const config = { ...DEFAULT, pcbSizeX: 50, pcbSizeY: 30, pcbOutlinePoints: [],
+      stencilPlacementEnabled: true, stencilSharedSheet: false,
+      stencilPlacements: { top: { x: 0, y: 5, quarter: 0 as const }, bottom: null } };
+    expect(clampBoardPaths(config)).toEqual([{ side: null, path: 'M-25,-10L25,-10L25,20L-25,20Z' }]);
+    expect(clampBoardPaths({ ...config, stencilPlacementEnabled: false })).toEqual([{ side: null, path: 'M-25,-15h50v30h-50Z' }]);
   });
 });

@@ -147,7 +147,7 @@ async function mountEditor(validate: (regions: ComponentReliefRegion[]) => Promi
   const old: ComponentReliefRegion = { id: 'manual', shape: 'rect', x: -3, y: -3, width: 3, height: 3 };
   const state = reactive({ modelValue: true, regions: initialRegions ?? [old], outline: [[-10, -10], [10, -10], [10, 10], [-10, 10]] as Array<[number, number]>,
     holes: [] as Array<Array<[number, number]>>, pads: [{ type: 'rect', cx: 0, cy: 0, polarity: 'D', parts: [] }] as PadPolygon[],
-    printSide: 'top' as 'top' | 'bottom', width: 20, height: 20, depth: 3, ejectHoleEnabled: true, validateRegions: validate, mergeRegions: merge, ...history });
+    printSide: 'top' as 'top' | 'bottom', width: 20, height: 20, traySize: 120, depth: 3, ejectHoleEnabled: true, validateRegions: validate, mergeRegions: merge, ...history });
   const commits: ComponentReliefRegion[][] = [];
   const depthUpdates: number[] = [];
   const ejectHoleUpdates: boolean[] = [];
@@ -1233,5 +1233,207 @@ describe('relief region cut modes', () => {
     editor.selectRegion(0); await nextTick();
     expect(editor.cutMode('through').props['aria-pressed']).toBe(true);
     expect(editor.depthInput()).toBeUndefined();
+  });
+});
+
+
+describe('manual edge relief', () => {
+  const edgeMode = (editor: Awaited<ReturnType<typeof mountEditor>>) => all(editor.root)
+    .find(element => element.tag === 'button' && element.props['aria-label'] === 'relief.overhang')!;
+  const drag = (editor: Awaited<ReturnType<typeof mountEditor>>, start: [number, number], end: [number, number], target?: Node) => {
+    editor.pointer('onPointerdown', ...start, target ? { target } : {});
+    editor.pointer('onPointermove', ...end, target ? { target } : {});
+    editor.pointer('onPointerup', ...end, target ? { target } : {});
+  };
+
+  it.each(['rect', 'circle', 'polygon'] as const)('preserves a straddling %s and validates it only at commit', async shape => {
+    const check = deferred<{ valid: boolean }>();
+    const validate = vi.fn(() => check.promise);
+    const editor = await mountEditor(validate, []);
+    editor.click(edgeMode(editor)); await nextTick();
+    if (shape === 'polygon') {
+      editor.choosePolygon(); await nextTick();
+      for (const [x, y] of [[7, -3], [13, -3], [12, 3], [7, 3]]) editor.pointer('onPointerdown', x, y);
+      expect(validate).not.toHaveBeenCalled();
+      editor.enter();
+    } else {
+      if (shape === 'circle') { editor.chooseTool('circleTool'); await nextTick(); }
+      editor.pointer('onPointerdown', 7, -3);
+      editor.pointer('onPointermove', 13, 3);
+      expect(validate).not.toHaveBeenCalled();
+      editor.pointer('onPointerup', 13, 3);
+    }
+    expect(validate).toHaveBeenCalledOnce();
+    expect(editor.commits).toHaveLength(0);
+    await nextTick();
+    const pending = all(editor.root).find(element => String(element.props.class).includes('is-checking'))!;
+    expect(pending.props['clip-path']).toBeUndefined();
+    const done = all(editor.root).find(element => element.props.class === 'relief-done')!;
+    expect(done.props['aria-disabled']).toBe(true);
+    editor.click(done);
+    expect(editor.state.modelValue).toBe(true);
+    expect((validate.mock.calls as unknown as [ComponentReliefRegion[]][])[0][0][0]).toMatchObject({ shape, overhang: true });
+    check.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+    expect(editor.state.regions[0]).toMatchObject({ shape, overhang: true });
+    expect(editor.state.regions[0].x + editor.state.regions[0].width / 2).toBeGreaterThan(10);
+    expect(editor.cutMode('through').props.disabled).toBe(true);
+    editor.click(editor.cutMode('through')); await nextTick();
+    expect(editor.state.regions[0].through).toBeFalsy();
+  });
+
+  it('continues editing a saved edge relief with the mode off, converting it when entirely inside', async () => {
+    const saved = { id: 'antenna', shape: 'rect' as const, x: 10, y: 0, width: 6, height: 4, overhang: true };
+    const validate = vi.fn(async () => ({ valid: true }));
+    const editor = await mountEditor(validate, [saved]);
+    const target = all(editor.root).find(element => element.props['data-relief-id'] === saved.id)!;
+    expect(edgeMode(editor).props['aria-pressed']).toBe(false);
+    expect(target.parent?.props['clip-path']).toBeUndefined();
+    drag(editor, [11, 0], [12, 0], target); await Promise.resolve(); await nextTick();
+    expect(editor.state.regions[0]).toMatchObject({ x: 11, overhang: true });
+    expect(validate).toHaveBeenCalledOnce();
+    drag(editor, [11, 0], [2, 0], target); await Promise.resolve(); await nextTick();
+    expect(editor.state.regions[0].x).toBe(2);
+    expect(editor.state.regions[0].overhang).toBeFalsy();
+  });
+
+  it('reports failed backend validation without persisting a draft or its closed-dialog result', async () => {
+    const closed = deferred<{ valid: boolean }>();
+    const validate = vi.fn<(regions: ComponentReliefRegion[]) => Promise<{ valid: boolean; error?: string }>>()
+      .mockResolvedValueOnce({ valid: false, error: 'hits the other pocket' }).mockReturnValueOnce(closed.promise);
+    const editor = await mountEditor(validate, []);
+    editor.click(edgeMode(editor)); await nextTick();
+    drag(editor, [7, -3], [13, 3]); await Promise.resolve(); await nextTick();
+    expect(editor.state.regions).toEqual([]);
+    expect(all(editor.root).map(text).some(value => value.includes('hits the other pocket'))).toBe(true);
+    drag(editor, [7, -3], [13, 3]);
+    editor.state.modelValue = false; await nextTick();
+    closed.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+    expect(editor.commits).toHaveLength(0);
+  });
+
+  it('allows an existing regular blind pocket to be extended by a numeric edit', async () => {
+    const saved = { id: 'near-edge', shape: 'rect' as const, x: 8, y: 0, width: 3, height: 4 };
+    const validate = vi.fn(async () => ({ valid: true }));
+    const editor = await mountEditor(validate, [saved]);
+    editor.click(edgeMode(editor));
+    editor.selectRegion(0); await nextTick();
+    const label = all(editor.root).find(element => element.tag === 'label' && text(element).includes('relief.width'))!;
+    const input = all(label).find(element => element.tag === 'input')!;
+    (input.props['onUpdate:modelValue'] as (value: number) => void)(8);
+    await Promise.resolve(); await nextTick();
+    expect(validate).toHaveBeenCalledOnce();
+    expect(editor.state.regions[0]).toMatchObject({ ...saved, width: 8, overhang: true });
+  });
+
+  const savedAntenna: ComponentReliefRegion = { id: 'antenna', shape: 'rect', x: 10, y: 0,
+    width: 6, height: 4, depth: 3, overhang: true };
+  const savedSocket: ComponentReliefRegion = { id: 'socket', shape: 'rect', x: -5, y: 0,
+    width: 4, height: 4, depth: 4 };
+
+  it.each(['region', 'all', 'clear', 'canvas hit', 'canvas marquee', 'keyboard all'] as const)(
+    'keeps a submitted edge depth change when %s selection follows immediately', async action => {
+      const check = deferred();
+      const validate = vi.fn(() => check.promise);
+      const editor = await mountEditor(validate, [savedAntenna, savedSocket]);
+      editor.selectRegion(0); await nextTick();
+      editor.updateDepth(6);
+      // Run in the same turn as the input event: the browser can dispatch a
+      // click before Vue has painted the disabled region list.
+      if (action === 'region') editor.selectRegion(1);
+      if (action === 'all') editor.selectAll();
+      if (action === 'clear') editor.clearSelection();
+      if (action === 'keyboard all') editor.key('a', { ctrlKey: true });
+      if (action === 'canvas hit') {
+        const socket = all(editor.root).find(element => element.props['data-relief-id'] === savedSocket.id)!;
+        editor.pointer('onPointerdown', -5, 0, { target: socket });
+        editor.pointer('onPointerup', -5, 0, { target: socket });
+      }
+      if (action === 'canvas marquee') drag(editor, [-9, -5], [-2, 5]);
+      await nextTick();
+      check.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+      expect(validate).toHaveBeenCalledOnce();
+      expect(editor.commits).toHaveLength(1);
+      expect(editor.state.regions[0].depth).toBe(6);
+      expect(editor.selectedIndices()).toEqual([0]);
+    });
+
+  it('does not begin a canvas selection if its focus change submits a numeric edit', async () => {
+    const check = deferred();
+    const editor = await mountEditor(() => check.promise, [savedAntenna, savedSocket]);
+    editor.selectRegion(0); await nextTick();
+    const socket = all(editor.root).find(element => element.props['data-relief-id'] === savedSocket.id)!;
+    Object.assign(editor.canvas(), { focus: () => editor.updateDepth(6) });
+    drag(editor, [-5, 0], [-3, 0], socket);
+    check.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+    expect(editor.commits).toHaveLength(1);
+    expect(editor.state.regions).toEqual([{ ...savedAntenna, depth: 6 }, savedSocket]);
+    expect(editor.selectedIndices()).toEqual([0]);
+  });
+
+  it('locks the region list while checking, but allows panning and unlocks after a rejected edit', async () => {
+    const check = deferred<{ valid: boolean; error?: string }>();
+    const editor = await mountEditor(() => check.promise, [savedAntenna, savedSocket]);
+    const controls = () => all(editor.root).filter(element => element.props.class === 'select-all'
+      || element.props.class === 'clear-selection' || element.props['aria-label'] === 'relief.selectedRegion');
+    editor.selectRegion(0); await nextTick();
+    editor.updateDepth(6); await nextTick();
+    const before = editor.canvas().props.viewBox;
+    editor.pointer('onPointerdown', -8, -8, { button: 2 });
+    editor.pointer('onPointermove', -4, -5, { button: 2 });
+    editor.pointer('onPointerup', -4, -5, { button: 2 }); await nextTick();
+    expect(editor.canvas().props.viewBox).not.toBe(before);
+    expect(controls().map(control => [control.tag, control.props.disabled])).toEqual(Array(4).fill(['button', true]));
+    check.resolve({ valid: false, error: 'Not enough wall remains' }); await Promise.resolve(); await nextTick();
+    expect(editor.commits).toHaveLength(0);
+    expect(editor.state.regions[0].depth).toBe(3);
+    expect(all(editor.root).some(element => text(element) === 'Not enough wall remains')).toBe(true);
+    expect(controls().every(control => !control.props.disabled)).toBe(true);
+    editor.selectRegion(1); await nextTick();
+    expect(editor.selectedIndices()).toEqual([1]);
+  });
+
+  it.each(['Escape', 'Backspace'])('ignores stale polygon validation after %s', async key => {
+    const check = deferred();
+    const validate = vi.fn(() => check.promise);
+    const editor = await mountEditor(validate, []);
+    editor.click(edgeMode(editor)); editor.choosePolygon(); await nextTick();
+    for (const [x, y] of [[7, -3], [13, -3], [12, 3], [7, 3]]) editor.pointer('onPointerdown', x, y);
+    editor.enter(); await nextTick();
+    expect(validate).toHaveBeenCalledOnce();
+    editor.key(key);
+    check.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+    expect(editor.commits).toHaveLength(0);
+  });
+
+  it.each([false, true])('undo cancels a pending edge edit before accessing saved history (%s)', async canUndo => {
+    const check = deferred();
+    const undo = vi.fn();
+    const editor = await mountEditor(() => check.promise, [], undefined, { canUndo, canRedo: false, undo, redo: vi.fn() });
+    editor.click(edgeMode(editor)); await nextTick();
+    drag(editor, [7, -3], [13, 3]); await nextTick();
+    const button = all(editor.root).find(element => element.props['aria-label'] === 'history.undo')!;
+    expect(button.props.disabled).toBe(false);
+    editor.key('z', { ctrlKey: true });
+    check.resolve({ valid: true }); await Promise.resolve(); await nextTick();
+    expect(editor.commits).toHaveLength(0);
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it('passes the entire cut to validation even beyond the default viewing margin', async () => {
+    const validate = vi.fn(async (_regions: ComponentReliefRegion[]) => ({ valid: true }));
+    const editor = await mountEditor(validate, []);
+    editor.click(edgeMode(editor)); await nextTick();
+    drag(editor, [7, -3], [36, 3]); await Promise.resolve(); await nextTick();
+    expect(validate.mock.calls[0][0][0]).toMatchObject({ x: 21.5, width: 29, overhang: true });
+  });
+
+  it('does not preflight or save a shape that lies wholly outside the PCB', async () => {
+    const validate = vi.fn(async () => ({ valid: true }));
+    const editor = await mountEditor(validate, []);
+    editor.click(edgeMode(editor)); await nextTick();
+    drag(editor, [12, -3], [16, 3]); await nextTick();
+    expect(validate).not.toHaveBeenCalled();
+    expect(editor.commits).toHaveLength(0);
+    expect(all(editor.root).some(element => text(element) === 'relief.outsideBoard')).toBe(true);
   });
 });

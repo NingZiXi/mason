@@ -13,6 +13,7 @@ import * as automatic from '../component-relief-auto';
 import * as padGuide from '../relief-pad-guide';
 import * as shortcuts from '../history-shortcuts';
 import * as params from '../model-params';
+import * as placement from '../stencil-placement';
 
 // Compile both actual templates and mount the actual Element Plus switch. This
 // covers the parent binding and component event contract omitted by an editor
@@ -23,7 +24,8 @@ const preview = defineComponent({ emits: ['edit'], setup: (_props, { emit }) => 
   'data-open-editor': true, onClick: () => emit('edit'),
 }) });
 let Editor: Component;
-function loadComponent(name: 'ComponentReliefEditor' | 'ComponentReliefForm'): Component {
+const invoke = vi.fn().mockResolvedValue({ valid: true });
+function loadComponent(name: 'ComponentReliefEditor' | 'ComponentReliefForm', editor = Editor): Component {
   const source = readFileSync(new URL(`../../components/${name}.vue`, import.meta.url), 'utf8');
   const descriptor = parse(source).descriptor;
   const script = compileScript(descriptor, { id: `integration-${name}` });
@@ -34,7 +36,7 @@ function loadComponent(name: 'ComponentReliefEditor' | 'ComponentReliefForm'): C
     if (dependency === 'vue') return Vue;
     if (dependency === 'element-plus') return { ElSwitch };
     if (dependency === 'vue-i18n') return { useI18n: () => ({ t: (key: string) => key }) };
-    if (dependency === '@tauri-apps/api/core') return { invoke: vi.fn() };
+    if (dependency === '@tauri-apps/api/core') return { invoke };
     if (dependency.endsWith('/stores/config')) return config;
     if (dependency.endsWith('/component-relief')) return relief;
     if (dependency.endsWith('/component-relief-editor')) return helpers;
@@ -43,7 +45,8 @@ function loadComponent(name: 'ComponentReliefEditor' | 'ComponentReliefForm'): C
     if (dependency.endsWith('/history-shortcuts')) return shortcuts;
     if (dependency.endsWith('/directives/app-tooltip')) return { vAppTooltip: {} };
     if (dependency.endsWith('/model-params')) return params;
-    if (dependency.endsWith('/ComponentReliefEditor.vue')) return { __esModule: true, default: Editor };
+    if (dependency.endsWith('/stencil-placement')) return placement;
+    if (dependency.endsWith('/ComponentReliefEditor.vue')) return { __esModule: true, default: editor };
     if (dependency.endsWith('/ComponentReliefPreview.vue')) return { default: preview };
     if (dependency.endsWith('/SlidingIndicator.vue')) return { default: empty };
     if (dependency.endsWith('/MotionCollapse.vue') || dependency.endsWith('/InlineHelp.vue')) return { default: passSlots };
@@ -89,30 +92,58 @@ const click = (element: Node) => (element.props.onClick as (event: unknown) => v
 let pinia: ReturnType<typeof createPinia>;
 const mounted: Array<() => void> = [];
 beforeEach(() => {
+  invoke.mockClear();
   pinia = createPinia(); setActivePinia(pinia);
   vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() });
 });
 afterEach(() => { mounted.splice(0).forEach(unmount => unmount()); disposePinia(pinia); vi.unstubAllGlobals(); });
 async function settle() { for (let index = 0; index < 8; ++index) { await Promise.resolve(); await nextTick(); } }
-async function mountForm(width = config.DEFAULT.ejectSlotWidth) {
+const boardOutline = (): Array<[number, number]> => [[-20, -15], [20, -15], [20, 15], [-20, 15]];
+async function mountForm(width = config.DEFAULT.ejectSlotWidth, component = Form, withBoard = true) {
   const store = config.useConfigStore();
-  Object.assign(store.config, { appMode: 'jig', componentReliefEnabled: true, ejectSlotWidth: width,
-    ejectHoleDiameter: 12.5, pcbOutlinePoints: [[-20, -15], [20, -15], [20, 15], [-20, 15]] });
+  if (withBoard) Object.assign(store.config, { appMode: 'jig', componentReliefEnabled: true, ejectSlotWidth: width,
+    ejectHoleDiameter: 12.5, pcbOutlinePoints: boardOutline() });
   await nextTick(); store.clearParameterHistory();
   const root = node('root');
-  const app = renderer.createApp(Form); app.use(pinia); app.provide(ID_INJECTION_KEY, { prefix: 1, current: 0 });
+  const app = renderer.createApp(component); app.use(pinia); app.provide(ID_INJECTION_KEY, { prefix: 1, current: 0 });
   app.component('ElDialog', passSlots);
   app.component('ElInputNumber', defineComponent({ setup: () => () => null }));
   app.mount(root); mounted.push(() => app.unmount());
   await settle();
-  click(all(root).find(element => element.props['data-open-editor'])!);
-  await settle();
+  if (withBoard) {
+    click(all(root).find(element => element.props['data-open-editor'])!);
+    await settle();
+  }
   const input = () => all(root).find(element => element.props.role === 'switch'
     && element.props['aria-label'] === 'config.ejectSlot')!;
   const toggle = async () => { expect(input()).toBeDefined(); click(input().parent!); await settle(); };
   return { store, root, input, toggle };
 }
+
+describe('relief entry before importing a board', () => {
+  it('keeps the disabled entry visible, then unlocks it when the board arrives', async () => {
+    const { store, root } = await mountForm(undefined, Form, false);
+    const entry = () => all(root).find(element => element.props.role === 'switch' && element.props['aria-label'] === 'relief.title');
+    expect(entry()).toBeDefined();
+    expect(entry()?.props.disabled).toBe(true);
+    expect(all(root).some(element => element.text === 'relief.importFirst')).toBe(true);
+    expect(all(root).some(element => element.props['data-open-editor'])).toBe(false);
+
+    const board = { width: 40, height: 30, center: { x: 0, y: 0 }, outlinePoints: boardOutline(), outlineHoles: [] };
+    store.applyGerberImport({ filename: 'board.gko', isPanel: false, mode: 'panel', hasPads: false,
+      variants: { panel: board, single: board } });
+    await settle();
+    expect(entry()?.props.disabled).toBe(false);
+    expect(entry()?.props['aria-checked']).toBe(false);
+    click(entry()!); await settle();
+    expect(entry()?.props['aria-checked']).toBe(true);
+    expect(all(root).some(element => element.props['data-open-editor'])).toBe(true);
+
+    store.config.appMode = 'stencil'; await settle();
+    expect(entry()).toBeUndefined();
+  });
+});
 
 describe('relief form and editor eject-hole integration', () => {
   it.each([config.DEFAULT.ejectSlotWidth, 0])('shows the actual saved switch state for width %s', async width => {
@@ -137,5 +168,43 @@ describe('relief form and editor eject-hole integration', () => {
     store.config.ejectSlotWidth = config.DEFAULT.ejectSlotWidth; await settle();
     expect(input().props['aria-checked']).toBe(true);
     expect(store.config.ejectHoleDiameter).toBe(12.5);
+  });
+});
+
+describe('relief editing on the shared dual-pocket tray', () => {
+  it('validates both slots and passes the bottom plan as the active merge input', async () => {
+    const front = { id: 'front', shape: 'rect', x: 0, y: 0, width: 5, height: 4, depth: 3 } as const;
+    const back = { ...front, id: 'back', depth: 10 };
+    const editor = defineComponent({ props: ['validateRegions', 'mergeRegions'], setup: props => () => h('button', {
+      'data-test-relief-edit': true,
+      onClick: async () => {
+        await props.validateRegions([back]);
+        await props.mergeRegions([back], 1, ['back']);
+      },
+    }) });
+    const { store, root } = await mountForm(config.DEFAULT.ejectSlotWidth, loadComponent('ComponentReliefForm', editor));
+    Object.assign(store.config, { pcbSizeX: 40, pcbSizeY: 30, stencilSizeX: 100, stencilSizeY: 100,
+      componentReliefRegions: { top: [front], bottom: [] }, jigPrintSide: 'bottom' });
+    store.setSharedStencilSheet(true);
+    store.setStencilPlacements({ top: { x: 0, y: 21, quarter: 0 }, bottom: null });
+    await settle();
+    const edit = () => click(all(root).find(el => el.props['data-test-relief-edit'])!);
+    edit(); await settle();
+    expect(invoke).toHaveBeenNthCalledWith(1, 'validate_component_relief', { params: expect.objectContaining({
+      shared_stencil_tray: false, jig_print_side: 'bottom', component_relief_regions: [back],
+    }) });
+
+    store.setStencilPlacement('bottom', { x: 0, y: -22, quarter: 2 });
+    await settle(); invoke.mockClear();
+    edit(); await settle();
+    expect(invoke).toHaveBeenNthCalledWith(1, 'validate_component_relief', { params: expect.objectContaining({
+      shared_stencil_tray: true, jig_print_side: 'top', component_relief_regions: [front], component_relief_regions_peer: [back],
+    }) });
+    expect(invoke).toHaveBeenNthCalledWith(2, 'merge_component_relief', { gap: 1, selectedIds: ['back'],
+      params: expect.objectContaining({ shared_stencil_tray: true, jig_print_side: 'bottom',
+        pcb_placement: { x: 0, y: -22, quarter: 2 }, pcb_placement_peer: { x: 0, y: 21, quarter: 0 },
+        component_relief_regions: [back], component_relief_regions_peer: [front],
+      }),
+    });
   });
 });

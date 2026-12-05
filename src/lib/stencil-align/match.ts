@@ -37,6 +37,8 @@ export interface BoardInstance {
   rms: number;
   /** Indices of the blobs explained by this instance. */
   blobs: number[];
+  /** A materially different pose also explains almost all the same openings. */
+  ambiguous?: true;
 }
 
 function ringArea(points: ReadonlyArray<readonly [number, number]>): { area: number; cx: number; cy: number } {
@@ -181,13 +183,13 @@ function apply(s: Similarity, x: number, y: number): Vec2 {
   return [s.a * x - s.b * y + s.tx, s.b * x + s.a * y + s.ty];
 }
 
-interface Assignment { inliers: number; pairs: Array<[number, number]>; rms: number }
+interface Assignment { inliers: number; pairs: Array<[number, number]>; rms: number; shapeRms: number }
 
 /** Greedy one-to-one assignment of oriented pads to blobs under a transform. */
 function assign(feats: PadFeature[], grid: BlobGrid, s: Similarity, tol: number, loose: boolean, used?: Set<number>): Assignment {
   const taken = new Set<number>();
   const pairs: Array<[number, number]> = [];
-  let sq = 0;
+  let sq = 0, shapeSq = 0;
   for (let k = 0; k < feats.length; k++) {
     const f = feats[k];
     const [x, y] = apply(s, f.x, f.y);
@@ -195,9 +197,15 @@ function assign(feats: PadFeature[], grid: BlobGrid, s: Similarity, tol: number,
     if (j < 0 || taken.has(j) || used?.has(j)) continue;
     taken.add(j);
     pairs.push([k, j]);
-    sq += (grid.blobs[j].x - x) ** 2 + (grid.blobs[j].y - y) ** 2;
+    const blob = grid.blobs[j];
+    sq += (blob.x - x) ** 2 + (blob.y - y) ** 2;
+    // Shape is a secondary tie breaker. Distinct opening sizes can rule out
+    // a candidate even when a periodic centroid grid has zero displacement.
+    shapeSq += Math.log((blob.width + .1) / (f.width + .1)) ** 2
+      + Math.log((blob.height + .1) / (f.height + .1)) ** 2;
   }
-  return { inliers: pairs.length, pairs, rms: pairs.length ? Math.sqrt(sq / pairs.length) : Infinity };
+  return { inliers: pairs.length, pairs, rms: pairs.length ? Math.sqrt(sq / pairs.length) : Infinity,
+    shapeRms: pairs.length ? Math.sqrt(shapeSq / (2 * pairs.length)) : Infinity };
 }
 
 /**
@@ -233,7 +241,88 @@ export interface MatchOptions {
 const MAX_ANCHORS = 24;
 /** Distinct translations refined per orientation. */
 const MAX_HYPOTHESES = 12;
+const MAX_NEARBY_HYPOTHESES = 6;
+const DISTINCT_HYPOTHESIS_MM = .35;
+const DISTINCT_PLACEMENT_MM = .30;
+const AMBIGUOUS_RMS_WINDOW_MM = .045;
+const AMBIGUOUS_OPENING_FRACTION = .96;
 
+function distinctPlacement(a: BoardInstance, b: BoardInstance) {
+  // These are physical placement fields, not the unconstrained fitted angle.
+  const qa = Math.round(a.rotation / (Math.PI / 2)), qb = Math.round(b.rotation / (Math.PI / 2));
+  return a.mirrored !== b.mirrored || (qa - qb) % 4 !== 0 || Math.hypot(a.x - b.x, a.y - b.y) >= DISTINCT_PLACEMENT_MM;
+}
+
+type ScoredCandidate = BoardInstance & { shapeRms: number };
+
+function plausibleAlternative(primary: ScoredCandidate, candidate: ScoredCandidate) {
+  const enough = Math.ceil(primary.inliers * AMBIGUOUS_OPENING_FRACTION);
+  return candidate.inliers >= enough && candidate.rms <= primary.rms + AMBIGUOUS_RMS_WINDOW_MM
+    && candidate.shapeRms <= primary.shapeRms + .10 && distinctPlacement(primary, candidate);
+}
+
+function ambiguityFor(primary: ScoredCandidate, alternatives: readonly ScoredCandidate[], claimed: ReadonlySet<number>) {
+  // Alternate copies elsewhere on the sheet are valid independent results.
+  // Only candidates that explain nearly the same observed openings compete.
+  const enough = Math.ceil(primary.inliers * AMBIGUOUS_OPENING_FRACTION);
+  return alternatives.some(candidate => {
+    if (!plausibleAlternative(primary, candidate)) return false;
+    let shared = 0;
+    for (const index of candidate.blobs) if (claimed.has(index) && ++shared >= enough) return true;
+    return false;
+  });
+}
+
+/** If coarse voting merged a dense repeat, probe nearby positions directly
+ * with 90° rotation and unit scale. A small fixed budget only runs on partial
+ * matches and never admits inverse evidence from elsewhere on the sheet. */
+function hasLocalRepeat(primary: ScoredCandidate, features: readonly PadFeature[], blobs: readonly StencilBlob[]) {
+  if (primary.inliers / primary.total >= .96 || primary.rms > .16) return false;
+  const quarter = ((Math.round(primary.rotation / (Math.PI / 2)) % 4 + 4) % 4);
+  const oriented = features.map(f => orient(f, { quarter, mirrored: primary.mirrored }));
+  const observed = primary.blobs.map(index => blobs[index]);
+  const tolerance = Math.max(.08, Math.min(.20, primary.rms * 1.8 + .045));
+  const grid = new BlobGrid(observed, .4);
+  const deltas = new Map<string, { dx: number; dy: number; count: number }>();
+  // Evenly sample Gerber pads so the probe budget is not consumed by one IC.
+  const samples = Math.min(oriented.length, 24);
+  for (let i = 0; i < samples; i++) {
+    const anchor = oriented[Math.floor(i * oriented.length / samples)];
+    for (const blob of observed) {
+      const dx = blob.x - anchor.x, dy = blob.y - anchor.y;
+      const distance = Math.hypot(dx - primary.x, dy - primary.y);
+      if (distance < DISTINCT_PLACEMENT_MM - .03 || distance > 1.6 || !compatible(anchor, blob)) continue;
+      const key = `${Math.round(dx / .085)},${Math.round(dy / .085)}`;
+      const d = deltas.get(key);
+      if (d) { d.dx += dx; d.dy += dy; d.count++; }
+      else deltas.set(key, { dx, dy, count: 1 });
+    }
+  }
+  const shifts = [...deltas.values()].sort((a, b) => b.count - a.count);
+  const enough = Math.ceil(primary.inliers * AMBIGUOUS_OPENING_FRACTION);
+  const distinct: Vec2[] = [];
+  for (const shift of shifts) {
+    const x = shift.dx / shift.count, y = shift.dy / shift.count;
+    if (distinct.some(p => Math.hypot(x - p[0], y - p[1]) < .13)) continue;
+    distinct.push([x, y]);
+    const initial = assign(oriented, grid, { a: 1, b: 0, tx: x, ty: y }, tolerance, false);
+    if (initial.inliers >= enough * .9) {
+      // The known copy establishes correlation; align only translations again
+      // to rule out a coarse-bin coincidence before marking a repeat.
+      let tx = 0, ty = 0;
+      for (const [pad, blob] of initial.pairs) {
+        tx += observed[blob].x - oriented[pad].x;
+        ty += observed[blob].y - oriented[pad].y;
+      }
+      tx /= initial.inliers; ty /= initial.inliers;
+      const verified = assign(oriented, grid, { a: 1, b: 0, tx, ty }, tolerance, false);
+      if (plausibleAlternative(primary, { ...primary, x: tx, y: ty, inliers: verified.inliers,
+        rms: verified.rms, shapeRms: verified.shapeRms })) return true;
+    }
+    if (distinct.length >= 10) break;
+  }
+  return false;
+}
 /** Find every copy of a paste layer on the stencil, best first. */
 export function findBoardInstances(pads: readonly PadFeature[], blobs: readonly StencilBlob[], opts: MatchOptions = {}): BoardInstance[] {
   if (pads.length === 0 || blobs.length === 0) return [];
@@ -243,7 +332,7 @@ export function findBoardInstances(pads: readonly PadFeature[], blobs: readonly 
   const minInliers = Math.min(pads.length, 3);
   const grid = new BlobGrid(blobs);
   const exclude = opts.exclude;
-  const candidates: BoardInstance[] = [];
+  const candidates: ScoredCandidate[] = [];
 
   for (const o of opts.orientations ?? ORIENTATIONS) {
     const feats = pads.map(f => orient(f, o));
@@ -271,15 +360,24 @@ export function findBoardInstances(pads: readonly PadFeature[], blobs: readonly 
       }
     }
     hypotheses.sort((a, b) => b.score - a.score);
-    // Anchors on one copy vote slightly different translations; keep only the
-    // strongest of each cluster so weaker copies still reach refinement.
+    // Nearby raw votes may converge to one answer, but preserve submillimetre
+    // pitch alternatives that will generate meaningfully different trays.
+    // Reserve a few slots for near-duplicates without starving other copies.
     const distinct: typeof hypotheses = [];
     for (const h of hypotheses) {
       if (distinct.some(d => Math.hypot(d.tx - h.tx, d.ty - h.ty) < 1.5)) continue;
       distinct.push(h);
       if (distinct.length >= MAX_HYPOTHESES) break;
     }
-    for (const h of distinct) {
+    const nearby: typeof hypotheses = [];
+    for (const h of hypotheses) {
+      const distance = (d: typeof h) => Math.hypot(d.tx - h.tx, d.ty - h.ty);
+      if (!distinct.some(d => distance(d) < 1.5) || distinct.some(d => distance(d) < DISTINCT_HYPOTHESIS_MM)
+        || nearby.some(d => distance(d) < DISTINCT_HYPOTHESIS_MM)) continue;
+      nearby.push(h);
+      if (nearby.length >= MAX_NEARBY_HYPOTHESES) break;
+    }
+    for (const h of [...distinct, ...nearby]) {
       const refined = refine(feats, grid, { a: 1, b: 0, tx: h.tx, ty: h.ty }, coarse, tol, exclude as Set<number> | undefined);
       if (!refined) continue;
       const { s, result } = refined;
@@ -289,19 +387,21 @@ export function findBoardInstances(pads: readonly PadFeature[], blobs: readonly 
         mirrored: o.mirrored,
         rotation: normalizeAngle(o.quarter * Math.PI / 2 + Math.atan2(s.b, s.a)),
         scale, x: s.tx, y: s.ty,
-        inliers: result.inliers, total: feats.length, rms: result.rms,
+        inliers: result.inliers, total: feats.length, rms: result.rms, shapeRms: result.shapeRms,
         blobs: result.pairs.map(([, j]) => j),
       });
     }
   }
 
   // Strongest explanations first; later copies may not reuse their openings.
-  candidates.sort((a, b) => b.inliers - a.inliers || a.rms - b.rms);
+  candidates.sort((a, b) => b.inliers - a.inliers || a.rms + .05 * a.shapeRms - b.rms - .05 * b.shapeRms);
   const claimed = new Set<number>();
   const accepted: BoardInstance[] = [];
   for (const c of candidates) {
     if (c.blobs.some(j => claimed.has(j))) continue;
-    accepted.push(c);
+    const { shapeRms: _shapeRms, ...instance } = c;
+    const ambiguous = ambiguityFor(c, candidates, new Set(c.blobs)) || hasLocalRepeat(c, pads, blobs);
+    accepted.push(ambiguous ? { ...instance, ambiguous: true } : instance);
     c.blobs.forEach(j => claimed.add(j));
     if (accepted.length >= (opts.maxInstances ?? 8)) break;
   }

@@ -1,4 +1,5 @@
 import type { PadPolygon } from './gerber/pads';
+import { sharedStencilTrayPlacements, type StencilPlacementPlans } from './stencil-placement';
 
 export type JigPrintSide = 'top' | 'bottom';
 
@@ -17,6 +18,8 @@ export interface ComponentReliefRegion {
   depth?: number;
   /** Cut through the complete tray; retain depth for returning to a blind pocket. */
   through?: boolean;
+  /** Allow a blind pocket to extend beyond the PCB edge for an overhanging part. */
+  overhang?: boolean;
 }
 
 export interface ComponentReliefMergeResult {
@@ -64,6 +67,8 @@ interface ReliefConfig {
   pcbThickness: number;
   /** A board placed on the stencil is also generated for its printing side. */
   stencilPlacementEnabled?: boolean;
+  stencilSharedSheet?: boolean;
+  stencilPlacements?: StencilPlacementPlans;
 }
 
 export function activeReliefRegions(config: ReliefConfig): ComponentReliefRegion[] {
@@ -73,7 +78,13 @@ export function activeReliefRegions(config: ReliefConfig): ComponentReliefRegion
 
 /** Increase the material below the PCB, never the PCB-to-stencil gap. */
 export function effectiveInsertHeight(config: ReliefConfig): number {
-  const range = reliefDepthRange(activeReliefRegions(config), config.componentReliefDepth);
+  const pair = config.stencilPlacementEnabled && config.stencilPlacements && sharedStencilTrayPlacements({
+    appMode: config.appMode, jigPrintSide: config.jigPrintSide, stencilSharedSheet: config.stencilSharedSheet,
+    stencilPlacementEnabled: true, stencilPlacements: config.stencilPlacements,
+  });
+  const regions = config.componentReliefEnabled && pair
+    ? [...config.componentReliefRegions.top, ...config.componentReliefRegions.bottom] : activeReliefRegions(config);
+  const range = reliefDepthRange(regions, config.componentReliefDepth);
   return range
     ? Math.max(config.insertHeight, config.pcbThickness + range.max + RELIEF_FLOOR_THICKNESS)
     : config.insertHeight;

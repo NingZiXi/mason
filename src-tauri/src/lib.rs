@@ -5,6 +5,7 @@ mod commands;
 mod export_directory;
 mod error;
 mod generation;
+mod photo_transfer;
 mod python_detect;
 mod scad;
 mod skin_icon;
@@ -12,6 +13,8 @@ mod skin_icon;
 mod window_frame;
 
 pub fn run() {
+    use tauri::Manager;
+
     let context = tauri::generate_context!();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-bundled-engine")) {
         let result = tauri::utils::platform::resource_dir(context.package_info(), &tauri::utils::Env::default())
@@ -29,7 +32,8 @@ pub fn run() {
         window_frame::install(app);
         Ok(())
     });
-    builder
+    let app = builder
+        .manage(photo_transfer::PhotoTransfers::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
@@ -54,7 +58,16 @@ pub fn run() {
             commands::commit_model_export,
             commands::abort_model_export,
             skin_icon::set_skin_icon,
+            photo_transfer::start_stencil_photo_transfer,
+            photo_transfer::stencil_photo_transfer_status,
+            photo_transfer::take_stencil_photo_transfer,
+            photo_transfer::stop_stencil_photo_transfer,
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application");
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            handle.state::<photo_transfer::PhotoTransfers>().shutdown();
+        }
+    });
 }

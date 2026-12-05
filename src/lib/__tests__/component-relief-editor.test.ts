@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { canAppendReliefVertex, createReliefPolygon, drawReliefRegion, fitReliefView, isValidReliefPolygon, moveReliefRegion, reliefDepthLabelLayout, reliefDepthOpacity, reliefHandleSize,
-  reliefScreenPoint, reliefRegionIntersectsBoard, reliefRegionsInMarquee, resizeReliefRegion, updateReliefDimensions, updateReliefVertex,
+  reliefScreenPoint, reliefAreaBounds, reliefRegionCrossesBoardEdge, reliefRegionIntersectsBoard, reliefRegionsInMarquee, resizeReliefRegion, updateReliefDimensions, updateReliefVertex,
   zoomReliefView } from '../component-relief-editor';
 import { MAX_RELIEF_VERTICES } from '../component-relief';
 import type { ComponentReliefRegion } from '../component-relief';
@@ -331,5 +331,26 @@ describe('component relief editing coordinates', () => {
     expect(reliefRegionIntersectsBoard(createReliefPolygon(hole, 'same-hole')!, outline, [hole], 40, 40)).toBe(false);
     const crossing = createReliefPolygon([[-4, -4], [6, -4], [0, 4]], 'crossing')!;
     expect(reliefRegionIntersectsBoard(crossing, outline, [hole], 40, 40)).toBe(true);
+  });
+});
+
+
+describe('relief across the true board outline', () => {
+  const outline: Array<[number, number]> = [[-10, -10], [10, -10], [10, -2], [-2, -2], [-2, 10], [-10, 10]];
+  it('detects a concave edge inside the board bounds and ignores exact tangency', () => {
+    for (const shape of ['rect', 'circle'] as const) {
+      expect(reliefRegionCrossesBoardEdge({ ...region, shape, x: -2, y: 3, width: 4, height: 4 }, outline, 20, 20)).toBe(true);
+      expect(reliefRegionCrossesBoardEdge({ ...region, shape, x: -4, y: 3, width: 4, height: 4 }, outline, 20, 20)).toBe(false);
+    }
+    const straddle = createReliefPolygon([[-5, 1], [-2, 2], [1, 3], [-2, 5], [-4, 4]], 'overhang')!;
+    const tangent = createReliefPolygon([[-5, 1], [-2, 2], [-2, 5], [-4, 4]], 'ordinary')!;
+    expect(reliefRegionCrossesBoardEdge(straddle, outline, 20, 20)).toBe(true);
+    expect(reliefRegionCrossesBoardEdge(tangent, outline, 20, 20)).toBe(false);
+  });
+
+  it('fits the entire visible overhang without enlarging the view for clipped ordinary regions', () => {
+    const large = { ...region, x: 29, y: -20, width: 10, height: 14 };
+    expect(reliefAreaBounds(bounds, [large])).toEqual(bounds);
+    expect(reliefAreaBounds(bounds, [{ ...large, overhang: true }])).toEqual({ ...bounds, maxX: 34, minY: -27 });
   });
 });
