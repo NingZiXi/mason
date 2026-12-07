@@ -15,6 +15,7 @@ import { readPresetSettings } from "../lib/config-presets";
 import { useParameterHistory } from "../composables/useParameterHistory";
 import { setPadOverrides, setPadScales, type ApertureOverride, type PadSide } from "../lib/pad-overrides";
 import { emptyReliefPlans, effectiveInsertHeight, materializeReliefDepths, type ComponentReliefPlans, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
+import { canonicalJigJob, isSeparateJig, jigConfigForSide, pickJigFixture, preferredJigSide, type JigFixturePair, type JigFixtureSettings, type JigTrayMode } from '../lib/jig-printing';
 import { positioningPostLayout } from '../lib/positioning-post-layout';
 import { activeBoardPlacement, emptyPlacementPlans, isValidPlacement, placedSlotHalfXY, sameStencilPlacement, sharedSlotProfile, sharedStencilSheetActive, stencilPlacementStatus, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
 
@@ -32,6 +33,8 @@ export interface AppConfig {
   /** Board-specific second-side support. Plans are keyed by the face being printed. */
   componentReliefEnabled: boolean;
   jigPrintSide: JigPrintSide;
+  jigTrayMode: JigTrayMode;
+  jigFixtures: JigFixturePair | null;
   /** Default for newly drawn or automatically generated pockets (mm). */
   componentReliefDepth: number;
   componentReliefRegions: ComponentReliefPlans;
@@ -169,6 +172,8 @@ export const DEFAULT: AppConfig = {
   pcbThickness: 1.6,
   componentReliefEnabled: false,
   jigPrintSide: 'top',
+  jigTrayMode: 'single',
+  jigFixtures: null,
   componentReliefDepth: 3,
   componentReliefRegions: emptyReliefPlans(),
   stencilPlacementEnabled: false,
@@ -417,31 +422,35 @@ export function stencilClampFloor(c: AppConfig): number {
 }
 
 function computeJigSize(c: AppConfig): number {
-  const win = windowHalf(c);
-  const winFloor = 2 * win + 28;
-  const stencilFloor = stencilClampFloor(c);
-  // 约束 C:同实际定位柱布局,同时保护窗口孔壁、凸台圆角与外缘。
-  const postFloor = positioningPostLayoutFor(c).minimumJigSize;
-  // 5mm 步进取整:贴近结构下限,避免 20mm 步进白多出一圈边料
-  return Math.max(60, Math.ceil(Math.max(winFloor, stencilFloor, postFloor) / 5) * 5);
+  const minimum = Math.max(stencilClampFloor(c), 2 * windowHalf(c) + 28, positioningPostLayoutFor(c).minimumJigSize);
+  return Math.max(60, Math.ceil(minimum / 5) * 5);
 }
 
 export const useConfigStore = defineStore("config", () => {
   const config = ref<AppConfig>(JSON.parse(JSON.stringify(DEFAULT)));
   let restoringParameters = false;
+  let switchingFixture = false;
+  let fixtureProjection: JigFixtureSettings | undefined;
+  function showFixture(settings: JigFixtureSettings) {
+    const projection = { ...settings, pryNotchSides: [...settings.pryNotchSides] };
+    fixtureProjection = projection;
+    Object.assign(config.value, projection);
+    void nextTick(() => { if (fixtureProjection === projection) fixtureProjection = undefined; });
+  }
+  function configForJigSide(side: JigPrintSide) { return jigConfigForSide(config.value, side); }
   const stencilPlacementDrafts = ref<StencilPlacementPlans>(emptyPlacementPlans());
   const stencilPlacementSourceRevision = ref(0);
-  type PlacementContext = readonly [width: number, height: number, shared: boolean];
+  type PlacementContext = readonly [width: number, height: number, shared: boolean, fixture?: JigPrintSide];
   type PlacementState = { confirmed: StencilPlacementPlans; drafts: StencilPlacementPlans };
   // Only inactive contexts are retained, for this board/scope and app session.
   const retainedPlacementStates = new Map<string, PlacementState>();
   const placementContext = (): PlacementContext => {
     const c = config.value;
-    return [c.stencilSizeX, c.stencilSizeY, c.stencilSharedSheet];
+    return [c.stencilSizeX, c.stencilSizeY, c.stencilSharedSheet, isSeparateJig(c) ? c.jigPrintSide : undefined];
   };
-  function placementContextKey([width, height, shared]: PlacementContext) {
+  function placementContextKey([width, height, shared, fixture]: PlacementContext) {
     return Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
-      ? `${shared ? 'shared' : 'single'}:${width}:${height}` : null;
+      ? `${fixture ?? (shared ? 'shared' : 'single')}:${width}:${height}` : null;
   }
   const copyPoses = (plans: StencilPlacementPlans): StencilPlacementPlans => ({
     top: isValidPlacement(plans.top) ? { ...plans.top } : null,
@@ -463,7 +472,14 @@ export const useConfigStore = defineStore("config", () => {
   const historyEpoch = ref(0);
   // Session-only review, shared by the sidebar and every export format.
   // Never reuse an acknowledgement from a different board.
-  const stencilSizeReviewed = ref(false);
+  const commonStencilSizeReviewed = ref(false);
+  const fixtureSizeReviews = ref<Record<JigPrintSide, boolean>>({ top: false, bottom: false });
+  function isStencilSizeReviewedFor(side: JigPrintSide) {
+    return isSeparateJig(config.value) ? fixtureSizeReviews.value[side] : commonStencilSizeReviewed.value;
+  }
+  const stencilSizeReviewed = computed(() => isStencilSizeReviewedFor(config.value.jigPrintSide));
+  const allJigStencilSizesReviewed = computed(() => isSeparateJig(config.value)
+    ? fixtureSizeReviews.value.top && fixtureSizeReviews.value.bottom : commonStencilSizeReviewed.value);
   const stencilSizeReviewRevision = ref(0);
   const gerberOutlineSource = ref<'gerber' | 'pads-bounds' | null>(null);
   const gerberImporting = ref(false);
@@ -482,17 +498,43 @@ export const useConfigStore = defineStore("config", () => {
   watch(() => [config.value.gerberFilename, config.value.pcbOutlinePoints, config.value.pcbOutlineHoles,
     config.value.pcbSizeX, config.value.pcbSizeY, config.value.panelMode, config.value.panelBoardIndex,
     config.value.appMode, gerberOutlineSource.value], invalidateOutlineReview, { flush: 'sync' });
-  function invalidateStencilSizeReview() {
-    stencilSizeReviewed.value = false;
+  function invalidateStencilSizeReview(all = false) {
+    if (all || !isSeparateJig(config.value)) commonStencilSizeReviewed.value = false;
+    if (all) fixtureSizeReviews.value = { top: false, bottom: false };
+    else if (isSeparateJig(config.value)) fixtureSizeReviews.value[config.value.jigPrintSide] = false;
     stencilSizeReviewRevision.value++;
   }
-  function confirmStencilSizeReview(revision = stencilSizeReviewRevision.value) {
+  function confirmStencilSizeReview(revision = stencilSizeReviewRevision.value, side = config.value.jigPrintSide) {
     if (revision !== stencilSizeReviewRevision.value) return false;
-    stencilSizeReviewed.value = true;
+    if (isSeparateJig(config.value)) fixtureSizeReviews.value[side] = true;
+    else commonStencilSizeReviewed.value = true;
     return true;
   }
-  watch(() => [config.value.gerberFilename, config.value.pcbOutlinePoints,
-    config.value.stencilSizeX, config.value.stencilSizeY], invalidateStencilSizeReview, { flush: 'sync' });
+  watch(() => [config.value.gerberFilename, config.value.pcbOutlinePoints], () => invalidateStencilSizeReview(true), { flush: 'sync' });
+  watch(() => [config.value.stencilSizeX, config.value.stencilSizeY], () => {
+    if (!switchingFixture) invalidateStencilSizeReview();
+  }, { flush: 'sync' });
+
+  // PCB dimensions are shared; refresh inactive fixture defaults and their derived
+  // geometry too, without applying one fixture’s clamp and hardware settings to the other.
+  watch(() => [config.value.pcbSizeX, config.value.pcbSizeY], () => {
+    const c = config.value;
+    if (restoringParameters || !isSeparateJig(c) || !c.jigFixtures) return;
+    const side = c.jigPrintSide === 'top' ? 'bottom' : 'top';
+    const peer = configForJigSide(side);
+    if (!peer.stencilPlacementEnabled) {
+      if (peer.stencilSizeX < peer.pcbSizeX + .1) peer.stencilSizeX = Math.ceil((peer.pcbSizeX + 20) / 10) * 10;
+      if (peer.stencilSizeY < peer.pcbSizeY + .1) peer.stencilSizeY = Math.ceil((peer.pcbSizeY + 20) / 10) * 10;
+    }
+    if (peer.stencilSizeX !== c.jigFixtures[side].stencilSizeX || peer.stencilSizeY !== c.jigFixtures[side].stencilSizeY) {
+      fixtureSizeReviews.value[side] = false;
+      stencilSizeReviewRevision.value++;
+    }
+    peer.stencilLip = Math.max(0, Math.min(stencilLipMax(peer), peer.stencilLip));
+    peer.platterMargin = effectivePlatterMargin(peer);
+    peer.jigSize = computeJigSize(peer);
+    c.jigFixtures = { ...c.jigFixtures, [side]: pickJigFixture(peer) };
+  });
 
   // 派生:周圈螺丝位置(与 Python compute_perimeter_screw_positions 同算法)
   // 孔带靠外:螺丝圆心距外缘 10mm,窗口→螺丝的内侧带完整留给钢网夹紧;
@@ -535,17 +577,32 @@ export const useConfigStore = defineStore("config", () => {
   // Changing either makes an unconfirmed context; returning to an exact
   // earlier context can reuse it without confusing it with another sheet.
   watch(placementContext, (current, previous) => {
-    if (restoringParameters) return;
+    if (restoringParameters || switchingFixture) return;
     const incoming = placementContextKey(current), outgoing = placementContextKey(previous);
     if (incoming === outgoing) return;
     const c = config.value;
     const confirmed = copyPoses(c.stencilPlacements);
+    const fixture = current[3];
+    if (fixture) {
+      // Resizing one fixture only invalidates that face's own sheet pose.
+      const retained = incoming ? retainedPlacementStates.get(incoming) : undefined;
+      if (incoming) retainedPlacementStates.delete(incoming);
+      retainPlacementState(outgoing, { confirmed: { ...emptyPlacementPlans(), [fixture]: confirmed[fixture] }, drafts: emptyPlacementPlans() });
+      c.stencilPlacements = { ...c.stencilPlacements, [fixture]: retained?.confirmed[fixture] ?? null };
+      return;
+    }
     retainPlacementState(outgoing, { confirmed, drafts: copyPoses(stencilPlacementDrafts.value) });
     const retained = incoming ? retainedPlacementStates.get(incoming) : undefined;
     if (incoming) retainedPlacementStates.delete(incoming);
     const fromSingle = current[2] && !previous[2] && current[0] === previous[0] && current[1] === previous[1];
     c.stencilPlacements = retained?.confirmed ?? emptyPlacementPlans();
-    stencilPlacementDrafts.value = retained?.drafts ?? (fromSingle ? confirmed : emptyPlacementPlans());
+    const source = previous[3] && c.jigFixtures
+      ? STENCIL_SIDES.reduce((poses, side) => {
+        const settings = side === previous[3] ? c : c.jigFixtures![side];
+        if (settings.stencilSizeX === current[0] && settings.stencilSizeY === current[1]) poses[side] = confirmed[side];
+        return poses;
+      }, emptyPlacementPlans()) : confirmed;
+    stencilPlacementDrafts.value = retained?.drafts ?? (fromSingle ? source : emptyPlacementPlans());
   }, { flush: 'sync' });
 
   // 板子/钢网尺寸变化 → 自动钳制到下界:
@@ -568,6 +625,7 @@ export const useConfigStore = defineStore("config", () => {
       config.value.stencilSharedSheet,
       config.value.stencilPlacements,
       config.value.jigPrintSide,
+      config.value.jigTrayMode,
       config.value.pcbOutlinePoints,
       config.value.baseHeight,
       config.value.topCoverHeight,
@@ -581,6 +639,8 @@ export const useConfigStore = defineStore("config", () => {
     () => {
       if (restoringParameters) return;
       const c = config.value;
+      if (fixtureProjection && c.stencilSizeX === fixtureProjection.stencilSizeX && c.stencilSizeY === fixtureProjection.stencilSizeY
+        && c.stencilLip === fixtureProjection.stencilLip) return;
       if (!c.stencilPlacementEnabled && c.stencilSizeX < c.pcbSizeX + 0.1) {
         c.stencilSizeX = Math.ceil((c.pcbSizeX + 20) / 10) * 10;
       }
@@ -611,7 +671,7 @@ export const useConfigStore = defineStore("config", () => {
       config.value.jigPrintSide,
     ],
     () => {
-      if (restoringParameters) return;
+      if (restoringParameters || fixtureProjection) return;
       config.value.jigSize = computeJigSize(config.value);
     }
   );
@@ -632,7 +692,7 @@ export const useConfigStore = defineStore("config", () => {
   watch(
     () => config.value.screwSpec,
     (spec) => {
-      if (restoringParameters) return;
+      if (restoringParameters || fixtureProjection?.screwSpec === spec) return;
       const s = SCREW_SPECS[spec as ScrewSpec];
       if (!s) return;
       config.value.periScrewD = s.holeD;
@@ -759,7 +819,7 @@ export const useConfigStore = defineStore("config", () => {
     const settings = readPresetSettings(raw, DEFAULT);
     history.breakGroup();
     if (settings.componentReliefDepth !== config.value.componentReliefDepth) {
-      config.value.componentReliefRegions = materializeReliefDepths(config.value.componentReliefRegions, config.value.componentReliefDepth);
+      materializeActiveReliefDepths();
     }
     restoringParameters = true;
     try {
@@ -790,7 +850,11 @@ export const useConfigStore = defineStore("config", () => {
 
     // Relief coordinates belong to one board and must never leak to a different
     // import, panel scope or selected child board. Mode switches keep this plan.
-    if (c.pcbOutlinePoints !== v.outlinePoints) resetComponentRelief();
+    if (force || c.pcbOutlinePoints !== v.outlinePoints || c.pcbOutlineHoles !== v.outlineHoles
+      || c.panelMode !== selection.mode || c.panelBoardIndex !== selection.index) {
+      resetComponentRelief();
+      invalidateStencilSizeReview(true);
+    }
     if (force || c.pcbOutlinePoints !== v.outlinePoints || c.pcbOutlineHoles !== v.outlineHoles
       || c.panelMode !== selection.mode || c.panelBoardIndex !== selection.index) resetStencilPlacement();
 
@@ -801,6 +865,7 @@ export const useConfigStore = defineStore("config", () => {
     // 板框与焊盘必须来自同一次导入；没有锡膏层时清除上一块板的数据。
     c.stencilPadsTop = cached.hasPads ? v.topPads ?? [] : [];
     c.stencilPadsBottom = cached.hasPads ? v.bottomPads ?? [] : [];
+    c.jigPrintSide = preferredJigSide(!!c.stencilPadsTop.length, !!c.stencilPadsBottom.length);
 
     // 钢网尺寸:口径切换会改变板子长宽,逐轴只放大不缩小
     //   下界 = ceil((板边+20)/10)*10(与 watch 同式)
@@ -910,6 +975,8 @@ export const useConfigStore = defineStore("config", () => {
   function resetComponentRelief() {
     config.value.componentReliefEnabled = false;
     config.value.jigPrintSide = 'top';
+    config.value.jigTrayMode = 'single';
+    config.value.jigFixtures = null;
     config.value.componentReliefRegions = emptyReliefPlans();
   }
 
@@ -928,19 +995,54 @@ export const useConfigStore = defineStore("config", () => {
     const arrangementChanged = enabled !== c.stencilSharedSheet;
     if (!arrangementChanged && (!enabled || c.stencilPlacementEnabled)) return;
     history.breakGroup();
-    if (enabled) c.stencilPlacementEnabled = true;
-    if (!arrangementChanged) return;
+    if (!arrangementChanged) {
+      if (enabled) c.stencilPlacementEnabled = true;
+      return;
+    }
+    const wasSeparate = isSeparateJig(c);
+    if (enabled && wasSeparate && c.jigFixtures) {
+      const side = c.jigPrintSide;
+      c.jigFixtures = { ...c.jigFixtures, [side]: pickJigFixture(c) };
+      for (const face of STENCIL_SIDES) {
+        if (face === side) continue;
+        const s = c.jigFixtures[face];
+        retainPlacementState(placementContextKey([s.stencilSizeX, s.stencilSizeY, false, face]), {
+          confirmed: { ...emptyPlacementPlans(), [face]: c.stencilPlacements[face] }, drafts: emptyPlacementPlans(),
+        });
+      }
+    }
+    if (!enabled && c.jigTrayMode === 'separate' && c.jigFixtures) {
+      const outgoing = placementContextKey(placementContext());
+      retainPlacementState(outgoing, { confirmed: copyPoses(c.stencilPlacements), drafts: copyPoses(stencilPlacementDrafts.value) });
+      switchingFixture = true;
+      try {
+        c.stencilSharedSheet = false;
+        showFixture(c.jigFixtures[c.jigPrintSide]);
+        const restored = emptyPlacementPlans();
+        for (const face of STENCIL_SIDES) {
+          const s = c.jigFixtures[face];
+          const key = placementContextKey([s.stencilSizeX, s.stencilSizeY, false, face]);
+          restored[face] = (key && retainedPlacementStates.get(key)?.confirmed[face]) || null;
+          if (key) retainedPlacementStates.delete(key);
+        }
+        c.stencilPlacements = restored;
+        stencilPlacementDrafts.value = emptyPlacementPlans();
+      } finally { switchingFixture = false; }
+      return;
+    }
+    const photo = wasSeparate ? undefined : samePhotoPlacements;
     c.stencilSharedSheet = enabled;
-    if (!enabled || !samePhotoPlacements || !hasPoses(samePhotoPlacements)) return;
+    if (enabled) c.stencilPlacementEnabled = true;
+    if (!enabled || !photo || !hasPoses(photo)) return;
 
     // The context watcher has restored any separately confirmed shared layout.
     // Keep a complete one. Without a complete same-photo result, never combine
     // a new face with an older confirmed face from another setup.
     const restored = c.stencilPlacements;
     if (restored.top && restored.bottom) return;
-    if (hasPoses(restored) && !(samePhotoPlacements.top && samePhotoPlacements.bottom)) return;
+    if (hasPoses(restored) && !(photo.top && photo.bottom)) return;
 
-    c.stencilPlacements = copyPoses(samePhotoPlacements);
+    c.stencilPlacements = copyPoses(photo);
     const drafts = { ...stencilPlacementDrafts.value };
     for (const side of STENCIL_SIDES) if (c.stencilPlacements[side]) drafts[side] = null;
     stencilPlacementDrafts.value = drafts;
@@ -982,11 +1084,60 @@ export const useConfigStore = defineStore("config", () => {
     c.componentReliefRegions = { ...c.componentReliefRegions, [c.jigPrintSide]: regions };
   }
 
+  function materializeActiveReliefDepths() {
+    const c = config.value;
+    const fixed = materializeReliefDepths(c.componentReliefRegions, c.componentReliefDepth);
+    c.componentReliefRegions = isSeparateJig(c)
+      ? { ...c.componentReliefRegions, [c.jigPrintSide]: fixed[c.jigPrintSide] } : fixed;
+  }
+
   function setComponentReliefDefaultDepth(depth: number | undefined) {
     if (depth === undefined || !Number.isFinite(depth) || depth < 0.5 || depth > 20 || depth === config.value.componentReliefDepth) return;
     const c = config.value;
-    c.componentReliefRegions = materializeReliefDepths(c.componentReliefRegions, c.componentReliefDepth);
+    materializeActiveReliefDepths();
     c.componentReliefDepth = depth;
+  }
+
+  function setJigPrinting(side: JigPrintSide, trayMode = config.value.jigTrayMode) {
+    const c = config.value;
+    if (side === c.jigPrintSide && trayMode === c.jigTrayMode) return;
+    const wasSeparate = isSeparateJig(c);
+    const willSeparate = isSeparateJig({ ...c, jigTrayMode: trayMode });
+    const outgoingSide = c.jigPrintSide;
+    const outgoing = pickJigFixture(c);
+    history.breakGroup();
+    switchingFixture = true;
+    try {
+      if (wasSeparate && c.jigFixtures) c.jigFixtures = { ...c.jigFixtures, [outgoingSide]: outgoing };
+      if (willSeparate && !c.jigFixtures) c.jigFixtures = { top: outgoing, bottom: outgoing };
+      c.jigPrintSide = side;
+      c.jigTrayMode = trayMode;
+      if (wasSeparate && !willSeparate && side !== outgoingSide && c.jigFixtures) {
+        showFixture(c.jigFixtures[side]);
+      }
+      if (willSeparate && c.jigFixtures) {
+        showFixture(c.jigFixtures[side]);
+        if (!wasSeparate) for (const face of STENCIL_SIDES) {
+          const settings = c.jigFixtures[face];
+          if (settings.stencilSizeX === outgoing.stencilSizeX && settings.stencilSizeY === outgoing.stencilSizeY) continue;
+          const key = placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, face]);
+          c.stencilPlacements = { ...c.stencilPlacements, [face]: (key && retainedPlacementStates.get(key)?.confirmed[face]) || null };
+          if (key) retainedPlacementStates.delete(key);
+        }
+      }
+      if (wasSeparate !== willSeparate) {
+        invalidateStencilSizeReview(true);
+        if (wasSeparate && c.jigFixtures) {
+          const peer = side === 'top' ? 'bottom' : 'top';
+          const settings = c.jigFixtures[peer];
+          if (settings.stencilSizeX !== c.stencilSizeX || settings.stencilSizeY !== c.stencilSizeY) {
+            const key = placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, peer]);
+            retainPlacementState(key, { confirmed: { ...emptyPlacementPlans(), [peer]: c.stencilPlacements[peer] }, drafts: emptyPlacementPlans() });
+            c.stencilPlacements = { ...c.stencilPlacements, [peer]: null };
+          }
+        }
+      }
+    } finally { switchingFixture = false; }
   }
 
   function setMode(mode: AppMode) {
@@ -1094,7 +1245,7 @@ export const useConfigStore = defineStore("config", () => {
   }
 
   const history = useParameterHistory({
-    config: () => config.value,
+    config: () => canonicalJigJob(config.value),
     context: () => {
       const c = config.value;
       return [historyEpoch.value, c.appMode, c.panelMode, c.panelBoardIndex, c.gerberFilename, c.pcbOutlinePoints,
@@ -1108,8 +1259,25 @@ export const useConfigStore = defineStore("config", () => {
         const { apertures, ...parameters } = snapshot;
         const outgoing = placementContextKey(placementContext());
         const confirmed = copyPoses(config.value.stencilPlacements);
+        const previous = config.value;
+        const before = STENCIL_SIDES.map(side => pickJigFixture(configForJigSide(side)));
+        const viewed = previous.jigPrintSide;
+        const wasSeparate = isSeparateJig(previous);
+        const restoresSeparate = isSeparateJig({ ...previous, ...parameters });
+        const projection = restoresSeparate && parameters.jigFixtures ? parameters.jigFixtures[viewed] : undefined;
         stencilPlacementDrafts.value = emptyPlacementPlans();
-        Object.assign(config.value, parameters);
+        switchingFixture = !!projection;
+        try {
+          Object.assign(config.value, parameters, projection ? { ...projection, jigPrintSide: viewed } : {});
+        } finally { switchingFixture = false; }
+        if (restoresSeparate !== wasSeparate) invalidateStencilSizeReview(true);
+        else if (restoresSeparate) for (const [index, side] of STENCIL_SIDES.entries()) {
+          const next = configForJigSide(side), old = before[index];
+          if (old.stencilSizeX !== next.stencilSizeX || old.stencilSizeY !== next.stencilSizeY) {
+            fixtureSizeReviews.value[side] = false;
+            stencilSizeReviewRevision.value++;
+          }
+        }
         const incoming = placementContextKey(placementContext());
         if (incoming !== outgoing) retainPlacementState(outgoing, { confirmed, drafts: emptyPlacementPlans() });
         // Undo's snapshot is authoritative for the context it restored.
@@ -1144,6 +1312,9 @@ export const useConfigStore = defineStore("config", () => {
     outlineReviewRevision,
     confirmOutlineEstimateReview,
     stencilSizeReviewed,
+    allJigStencilSizesReviewed,
+    isStencilSizeReviewedFor,
+    configForJigSide,
     stencilSizeReviewRevision,
     confirmStencilSizeReview,
     screwPositions,
@@ -1167,6 +1338,7 @@ export const useConfigStore = defineStore("config", () => {
     stencilPlacementDrafts,
     stencilPlacementSourceRevision: computed(() => stencilPlacementSourceRevision.value),
     setSharedStencilSheet,
+    setJigPrinting,
     setStencilPlacementDraft,
     setStencilPlacements,
     setStencilPlacement,

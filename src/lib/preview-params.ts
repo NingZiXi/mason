@@ -1,6 +1,7 @@
 import { computed, watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { AppConfig } from '../stores/config';
-import { placementGeometryKey } from './stencil-placement';
+import { isReversibleJig } from './jig-printing';
+import { placementGeometryKey, sharedStencilTrayPlacements } from './stencil-placement';
 import { apertureSnapshot } from './pad-overrides';
 import { buildScadParams, enginePads, modelParamsHash, modelReliefGeometry, scadPartHash, type ImportedGeometryKeys } from './model-params';
 
@@ -57,6 +58,7 @@ export function previewGeometrySource(c: AppConfig,
     c.appMode === 'jig' && c.ejectSlotWidth > 0 ? c.ejectHoleDiameter : 0,
     c.cornerScrewD, c.postClearance, c.periScrewD, c.outerCornerRadius, c.stencilLip, c.windowGap,
     c.pryNotchSides.join(','), c.pryNotchScale, reliefKey, placementGeometryKey(c),
+    isReversibleJig(c), c.appMode === 'jig' && !sharedStencilTrayPlacements(c) ? c.jigPrintSide : null,
     c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius,
     c.stencilFrameShape, c.pocketClearance,
     c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,

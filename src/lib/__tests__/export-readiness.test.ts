@@ -64,6 +64,15 @@ describe('jig tray preflight before opening an export transaction', () => {
     expect(validate).toHaveBeenCalledWith(sharedTray);
   });
 
+  it('checks the second independent tray before letting either set export', async () => {
+    const validate = vi.fn(async (params: Record<string, unknown>) => ({ valid: params.jig_print_side === 'top' }));
+    expect(await firstInvalidJigTray([
+      { name: 'insert', rust: 'pcb_insert', jigSide: 'top', params: { jig_print_side: 'top' } },
+      { name: 'insert', rust: 'pcb_insert', jigSide: 'bottom', params: { jig_print_side: 'bottom' } },
+    ], validate)).toMatchObject({ part: 'insert', side: 'bottom' });
+    expect(validate).toHaveBeenCalledTimes(2);
+  });
+
   it('ignores a validation result if the export snapshot becomes stale', async () => {
     let current = true;
     const validate = vi.fn(async () => { current = false; return { valid: false, error: 'stale error' }; });

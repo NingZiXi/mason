@@ -42,6 +42,7 @@ export function sameStencilPlacement(a: BoardPlacement | null, b: BoardPlacement
 interface PlacementConfig {
   appMode?: 'jig' | 'stencil';
   stencilSharedSheet?: boolean;
+  jigTrayMode?: 'single' | 'separate' | 'reversible';
   stencilPlacementEnabled: boolean;
   stencilPlacements: StencilPlacementPlans;
   jigPrintSide: JigPrintSide;
@@ -154,12 +155,16 @@ interface ClampConfig extends BoundsConfig {
 
 /** Both trays must enter the same centred window. Missing poses do not enlarge it. */
 export function placedSlotHalfXY(c: BoundsConfig & { pcbPocketClearance: number }) {
-  const sides = sharedStencilSheetActive(c) ? STENCIL_SIDES : [c.jigPrintSide];
+  const reversible = c.appMode !== 'stencil' && !sharedStencilSheetActive(c) && c.jigTrayMode === 'reversible';
+  const sides = sharedStencilSheetActive(c) || reversible ? STENCIL_SIDES : [c.jigPrintSide];
   let hx = 0, hy = 0;
   let hasPlacement = false;
   for (const side of sides) {
     const bounds = placedBoardBounds(c, side);
-    if (!bounds) continue;
+    if (!bounds) {
+      if (reversible) { hx = Math.max(hx, c.pcbSizeX / 2); hy = Math.max(hy, c.pcbSizeY / 2); }
+      continue;
+    }
     hasPlacement = true;
     hx = Math.max(hx, -bounds.minX, bounds.maxX);
     hy = Math.max(hy, -bounds.minY, bounds.maxY);

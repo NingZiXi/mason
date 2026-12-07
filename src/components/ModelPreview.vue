@@ -25,9 +25,11 @@ import { useCompletionFeedback } from "../composables/useCompletionFeedback";
 import { reviewStencilSizeForExport } from "../lib/stencil-export-review";
 import { reviewOutlineForExport } from "../lib/outline-export-review";
 import { defaultExportName, validExportName } from "../lib/export-name";
+import { exportsBothJigSides, isReversibleJig, isSeparateJig } from '../lib/jig-printing';
 import { modelExportPlan, captureModelExportParts, exportModels, ModelExportError, type ModelPartName, type ModelExportPart, type ModelExportProgress } from "../lib/model-export";
 import { exportReadiness, firstInvalidJigTray, jigReliefReady, placementExportStatus } from "../lib/export-readiness";
 import { createPreviewCameraMotion, createPreviewFramingMotion, matchesPreviewView, type PreviewView } from "../lib/preview-camera-motion";
+import JigFixtureSidePicker from './JigFixtureSidePicker.vue';
 import SlidingIndicator from "./SlidingIndicator.vue";
 import LiquidSegmentTrack from "./LiquidSegmentTrack.vue";
 import PreviewModeAction from "./PreviewModeAction.vue";
@@ -105,9 +107,14 @@ const PART_TO_RUST: Record<PartName, string> = {
 
 const appMode = computed(() => store.config.appMode);
 const sharedStencil = computed(() => sharedStencilSheetActive(store.config));
+const bothJigSides = computed(() => exportsBothJigSides(store.config));
+const separateJigs = computed(() => isSeparateJig(store.config));
+const reversibleJig = computed(() => isReversibleJig(store.config));
+const showFixturePreviewPicker = computed(() => bothJigSides.value && !(reversibleJig.value && activePart.value === 'insert'));
 const photoSizeMismatch = computed(() => !!photoStore.reference && !photoStore.matchesSheet);
-const placementStatus = computed(() => placementExportStatus(store, photoSizeMismatch.value));
-const placementPending = computed(() => sharedStencil.value ? placementStatus.value !== 'ready'
+const placementStatus = computed(() => placementExportStatus(store, photoSizeMismatch.value, true));
+const placementExportState = computed(() => placementExportStatus(store, photoSizeMismatch.value));
+const placementPending = computed(() => (sharedStencil.value || bothJigSides.value) ? placementStatus.value !== 'ready'
   : placementStatus.value === 'photo-size-changed');
 const placementWarnings = {
   incomplete: 'placement.incompleteExport', 'off-sheet': 'placement.offSheet', 'not-enough-grip': 'placement.notEnoughGrip',
@@ -116,11 +123,12 @@ const placementWarnings = {
 } as const;
 const placementPreviewHint = computed(() => {
   const status = placementStatus.value;
-  return status === 'ready' || status === 'incomplete' ? 'placement.previewPending' : placementWarnings[status];
+  return status === 'ready' || status === 'incomplete'
+    ? (separateJigs.value ? 'jigPrinting.fixtureOffsetPending' : bothJigSides.value ? 'jigPrinting.offsetPending' : 'placement.previewPending') : placementWarnings[status];
 });
 const placementSetupTitle = computed(() => placementStatus.value === 'photo-size-changed' ? 'placement.setupPhotoReviewTitle'
   : placementStatus.value !== 'incomplete' ? 'placement.setupReviewTitle' : 'placement.setupTitle');
-const placementSetupSlots = computed(() => (sharedStencil.value ? STENCIL_SIDES : [store.config.jigPrintSide]).map(side => ({
+const placementSetupSlots = computed(() => (sharedStencil.value || (bothJigSides.value && !separateJigs.value) ? STENCIL_SIDES : [store.config.jigPrintSide]).map(side => ({
   side,
   label: side === 'top' ? 'placement.frontSlot' : 'placement.backSlot',
   confirmed: isValidPlacement(store.config.stencilPlacements[side]) && !store.stencilPlacementDrafts[side],
@@ -772,7 +780,7 @@ function applyAssembly(parameterUpdate: boolean) {
     base: getOrParseGeometry("base", stlCache.value.base.bytes, stlCache.value.base.paramsHash),
     cover: getOrParseGeometry("cover", stlCache.value.cover.bytes, stlCache.value.cover.paramsHash),
   }, { ...store.config, insertHeight: effectiveInsertHeight(store.config),
-    jigPrintSide: store.config.componentReliefEnabled || placement ? effectiveJigPrintSide(store.config) : undefined,
+    jigPrintSide: effectiveJigPrintSide(store.config),
     placement,
     sharedPositions: confirmedAssemblyPositions.value,
     screwPositions: store.screwPositions, environmentMap: pcbEnvironment?.texture, palette: modelPalette.value });
@@ -2313,12 +2321,12 @@ onBeforeUnmount(() => {
   controls.value = null;
 });
 
-async function ensureStencilSizeReviewed() {
+async function ensureStencilSizeReviewed(side?: JigPrintSide) {
   const result = await reviewStencilSizeForExport(store, async size => {
     try {
       const message = h('div', { class: 'stencil-review-content' }, [
         h('div', { class: 'stencil-review-dimensions' }, [
-          h('span', { class: 'stencil-review-label' }, t('preview.reviewStencilSizeLabel')),
+          h('span', { class: 'stencil-review-label' }, t('preview.reviewStencilSizeLabel') + (side ? ` · ${t(`jigPrinting.${side}`)}` : '')),
           h('div', { class: 'stencil-review-value' }, [
             h('strong', `${size.x} × ${size.y}`), h('span', 'mm'),
           ]),
@@ -2332,10 +2340,13 @@ async function ensureStencilSizeReviewed() {
       });
       return true;
     } catch (action) {
-      if (action === 'cancel' && !disposed) emit('reviewStencilSize');
+      if (action === 'cancel' && !disposed) {
+        if (side) store.setJigPrinting(side);
+        emit('reviewStencilSize');
+      }
       return false;
     }
-  }, () => !disposed && !store.gerberImporting);
+  }, () => !disposed && !store.gerberImporting, side);
   if (result === 'changed') ElMessage.warning(t('preview.reviewStencilSizeChanged'));
   return result === 'ready';
 }
@@ -2371,21 +2382,26 @@ async function ensureOutlineReviewed() {
 
 function currentExportPlan(fmt: 'stl' | 'step') {
   const config = store.config;
-  return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length);
+  return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length, config);
 }
 
 const exportPartLabelKeys: Record<ModelExportPart['name'], string> = {
   base: 'preview.base', insert: 'preview.insert', cover: 'preview.cover',
   stencil_top: 'preview.stencilTop', stencil_bottom: 'preview.stencilBottom',
 };
-function exportPartLabel(name: ModelExportPart['name']) {
-  return t(name === 'insert' && sharedStencil.value ? 'placement.dualPocketTray' : exportPartLabelKeys[name]);
+function exportPartLabel(name: ModelExportPart['name'], side?: ModelExportPart['jigSide']) {
+  if (name === 'insert' && (side === 'shared' || reversibleJig.value)) return t('jigPrinting.sharedTray');
+  const label = t(name === 'insert' && sharedStencil.value ? 'placement.dualPocketTray' : exportPartLabelKeys[name]);
+  return side === 'top' || side === 'bottom' ? `${t(`jigPrinting.${side}`)} · ${label}` : label;
 }
 
 function checkPlacementForExport() {
-  const status = placementStatus.value;
+  const status = placementExportState.value;
+  if (separateJigs.value && status !== 'ready' && placementStatus.value === 'ready') {
+    store.setJigPrinting(store.config.jigPrintSide === 'top' ? 'bottom' : 'top');
+  }
   if (status === 'ready') return true;
-  ElMessage.warning(t(placementWarnings[status]));
+  ElMessage.warning(t(status === 'incomplete' && bothJigSides.value ? 'jigPrinting.offsetPending' : placementWarnings[status]));
   return false;
 }
 
@@ -2396,7 +2412,7 @@ async function chooseExportProjectName(fmt: 'stl' | 'step', parts: readonly Mode
         h('strong', t('preview.exportScopeLabel')),
         h('span', { class: 'export-scope-count' }, t('preview.exportScopeCount', { count: parts.length, format: fmt.toUpperCase() })),
       ]),
-      h('ul', { class: 'export-scope-parts', role: 'list' }, parts.map(({ name }) => h('li', { key: name }, exportPartLabel(name)))),
+      h('ul', { class: 'export-scope-parts', role: 'list' }, parts.map(({ name, filename, jigSide }) => h('li', { key: filename }, exportPartLabel(name, jigSide)))),
     ]),
     h('p', { class: 'export-name-note' }, t('preview.exportNameMessage')),
   ]);
@@ -2435,7 +2451,7 @@ const exportCount = computed(() => {
 });
 const exportBusyText = computed(() => {
   const step = exportProgress.value;
-  return step?.phase === 'write' ? `${exportCount.value} · ${exportPartLabel(step.part)}`
+  return step?.phase === 'write' ? `${exportCount.value} · ${exportPartLabel(step.part, step.side)}`
     : t(step?.phase === 'commit' ? 'preview.finalizingExport' : 'preview.exporting');
 });
 const exportButtonLabel = computed(() => {
@@ -2458,7 +2474,7 @@ async function exportAll(fmt: "stl" | "step") {
   const boardRevision = store.outlineReviewRevision;
   const sheetRevision = store.stencilSizeReviewRevision;
   const stillCurrent = () => !disposed && canUseModel.value && boardRevision === store.outlineReviewRevision
-    && sheetRevision === store.stencilSizeReviewRevision && placementStatus.value === 'ready'
+    && sheetRevision === store.stencilSizeReviewRevision && placementExportState.value === 'ready'
     && workSession.captureExport().every((value, index) => Object.is(value, snapshot[index]));
   const verifyCurrent = () => {
     if (stillCurrent()) return true;
@@ -2471,7 +2487,8 @@ async function exportAll(fmt: "stl" | "step") {
   workSession.exporting = true;
   try {
     if (!await ensureOutlineReviewed() || !verifyCurrent()) return;
-    if (!await ensureStencilSizeReviewed() || !verifyCurrent()) return;
+    const sheets = separateJigs.value ? STENCIL_SIDES : [undefined];
+    for (const side of sheets) if (!await ensureStencilSizeReviewed(side) || !verifyCurrent()) return;
     const parentDir = await open({
       directory: true,
       multiple: false,
@@ -2495,15 +2512,14 @@ async function exportAll(fmt: "stl" | "step") {
         const cached = stlCache.value[part];
         return cached?.paramsHash === partHash(part, params) ? cached.bytes : undefined;
       } : undefined);
-    const tray = exportParts.find(part => part.name === 'insert')?.params;
-    const hasOverhang = tray?.component_relief_enabled && (tray.component_relief_regions.some(region => region.overhang)
-      || tray.component_relief_regions_peer.some(region => region.overhang));
-    if (appMode.value === 'jig' && (store.config.stencilPlacementEnabled || hasOverhang)) {
+    const needsTrayCheck = exportParts.some(({ name, params }) => name === 'insert' && (params.reversible_jig_tray
+      || params.component_relief_regions.some(region => region.overhang) || params.component_relief_regions_peer.some(region => region.overhang)));
+    if (appMode.value === 'jig' && (separateJigs.value || store.config.stencilPlacementEnabled || needsTrayCheck)) {
       const failed = await firstInvalidJigTray(exportParts,
         params => invoke<{ valid: boolean; error?: string }>('validate_component_relief', { params }), stillCurrent);
       if (!verifyCurrent()) return;
       if (failed) {
-        ElMessage.error(`${exportPartLabel(failed.part)} · ${failed.error || t('relief.regionsRequired')}`);
+        ElMessage.error(`${exportPartLabel(failed.part, failed.side)} · ${failed.error || t('relief.regionsRequired')}`);
         return;
       }
     }
@@ -2529,7 +2545,7 @@ async function exportAll(fmt: "stl" | "step") {
         verifyCurrent();
         return;
       }
-      const part = e.failedPart && exportPartLabel(e.failedPart);
+      const part = e.failedPart && exportPartLabel(e.failedPart, e.failedSide);
       const msg = e.failedPart
         ? t('preview.exportPartFailed', { part, n: e.completed, total: e.total, msg: String(e.originalError) })
         : String(e.originalError);
@@ -2545,7 +2561,7 @@ async function exportAll(fmt: "stl" | "step") {
   }
 }
 
-const partTabs = computed<Array<{ name: PreviewName; label: string; color: string }>>(() => {
+const partTabs = computed<Array<{ name: PreviewName; label: string; shortLabel?: string; narrowLabel?: string; color: string }>>(() => {
   if (appMode.value === "stencil") {
     const c = store.config;
     const tabs: Array<{ name: PartName; label: string; color: string }> = [];
@@ -2559,9 +2575,11 @@ const partTabs = computed<Array<{ name: PreviewName; label: string; color: strin
     return tabs;
   }
   return [
-    { name: "insert" as PartName, label: exportPartLabel("insert"), color: colorHex(modelPalette.value.parts.insert) },
-    { name: "base" as PartName, label: t("preview.base"), color: colorHex(modelPalette.value.parts.base) },
-    { name: "cover" as PartName, label: t("preview.cover"), color: colorHex(modelPalette.value.parts.cover) },
+    { name: "insert" as PartName, label: exportPartLabel("insert"),
+      shortLabel: reversibleJig.value ? t('jigPrinting.sharedTrayShort') : undefined,
+      color: colorHex(modelPalette.value.parts.insert) },
+    { name: "base" as PartName, label: t("preview.base"), narrowLabel: reversibleJig.value ? t('jigPrinting.baseShort') : undefined, color: colorHex(modelPalette.value.parts.base) },
+    { name: "cover" as PartName, label: t("preview.cover"), narrowLabel: reversibleJig.value ? t('jigPrinting.coverShort') : undefined, color: colorHex(modelPalette.value.parts.cover) },
     { name: "assembly", label: t("preview.assembly"), color: colorHex(modelPalette.value.assembly) },
   ];
 });
@@ -2584,7 +2602,7 @@ watch(partTabs, (tabs) => {
 
 <template>
   <div class="preview-wrapper" :class="{ 'is-dark': ui.resolvedTheme === 'dark' }" :style="paletteStyles">
-    <div class="preview-header" :class="{ 'is-inspection': inspectionOpen }">
+    <div class="preview-header" :class="{ 'is-inspection': inspectionOpen, 'is-reversible': reversibleJig }">
       <div class="preview-modes" data-mode-motion="tools" role="group" :aria-label="t('preview.viewModes')">
         <LiquidSegmentTrack class="tab-group" :aria-label="t('preview.singleParts')">
           <button
@@ -2593,7 +2611,7 @@ watch(partTabs, (tabs) => {
             class="tab-btn"
             :class="{ active: activePart === tab.name }"
             :aria-pressed="activePart === tab.name"
-            :aria-label="inspectionOpen ? tab.label : undefined"
+            :aria-label="inspectionOpen || tab.shortLabel || tab.narrowLabel ? tab.label : undefined"
             @click="activePart = tab.name"
           >
             <span class="tab-dot" :style="{ background: tab.color }" />
@@ -2601,11 +2619,16 @@ watch(partTabs, (tabs) => {
               <span class="tab-label-full">{{ tab.label }}</span>
               <span class="tab-label-short" aria-hidden="true">{{ t(tab.name === 'stencil_bottom' ? 'stencil.bottomShort' : 'stencil.topShort') }}</span>
             </template>
-            <template v-else>{{ tab.label }}</template>
+            <template v-else-if="tab.narrowLabel">
+              <span class="fixture-label-full">{{ tab.label }}</span>
+              <span class="fixture-label-short" aria-hidden="true">{{ tab.narrowLabel }}</span>
+            </template>
+            <template v-else>{{ tab.shortLabel ?? tab.label }}</template>
           </button>
         </LiquidSegmentTrack>
         <span class="mode-divider" aria-hidden="true" />
         <PreviewModeAction v-if="appMode === 'jig'" kind="assembly" :active="activePart === 'assembly'"
+          :aria-label="t('preview.assembly')" :title="reversibleJig ? t('preview.assembly') : undefined"
           @activate="activePart = 'assembly'" />
         <PreviewModeAction v-else kind="inspection" :active="inspectionOpen" :disabled="!inspectionOpen && !canUseModel"
           @activate="inspectionOpen = !inspectionOpen" />
@@ -2613,7 +2636,7 @@ watch(partTabs, (tabs) => {
       <div class="header-actions">
         <button v-if="!inspectionOpen" :class="{ 'is-complete': refreshCompleted }" class="action-btn"
           @click="refreshAll" :disabled="refreshing || !canUseModel || placementPending"
-          :aria-busy="refreshing" :aria-label="t('preview.refresh')">
+          :aria-busy="refreshing" :aria-label="t('preview.refresh')" v-app-tooltip="reversibleJig ? t('preview.refresh') : ''">
           <ActionStatusIcon :state="refreshState">
             <svg viewBox="0 0 16 16" width="14" height="14">
               <path d="M13 8a5 5 0 1 1-1.5-3.5M13 3v3h-3"
@@ -2626,12 +2649,12 @@ watch(partTabs, (tabs) => {
             <span :class="{ 'is-visible': refreshState === 'success' }">{{ t('preview.refreshed') }}</span>
           </span>
         </button>
-        <button v-if="!inspectionOpen" ref="metricsButton" :class="{ active: showMetrics }" class="action-btn" :aria-pressed="showMetrics" :disabled="!showMetrics && (!showModelTools || !canUseModel)" @click="toggleMetrics" v-app-tooltip="t('preview.printInfo')">
+        <button v-if="!inspectionOpen" ref="metricsButton" :class="{ active: showMetrics }" class="action-btn" :aria-pressed="showMetrics" :disabled="!showMetrics && (!showModelTools || !canUseModel)" @click="toggleMetrics" :aria-label="t('preview.printInfo')" v-app-tooltip="t('preview.printInfo')">
           <svg viewBox="0 0 16 16" width="14" height="14">
             <path d="M8 1.5l5.5 3.1v6.8L8 14.5l-5.5-3.1V4.6zM8 8l5.5-3.1M8 8v6.5M8 8L2.5 4.9"
               fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
           </svg>
-          {{ t('preview.printInfo') }}
+          <span class="metrics-action-label">{{ t('preview.printInfo') }}</span>
         </button>
         <div class="export-actions" :class="{ 'is-disabled': exportDisabled, 'is-complete': exportState === 'success' }" :aria-busy="exporting">
           <button class="action-btn primary export-default"
@@ -2670,6 +2693,9 @@ watch(partTabs, (tabs) => {
       </div>
     </div>
 
+    <div v-if="showFixturePreviewPicker" class="fixture-preview-bar">
+      <JigFixtureSidePicker context="preview" />
+    </div>
     <div ref="containerEl" class="canvas-container" :class="{ measuring: measureMode, 'has-preview': hasPreview }">
       <div :inert="inspectionOpen || inspectionVisible" class="scene-layer" :data-mode-motion="!inspectionOpen && previewState === 'ready' ? 'scene' : undefined">
       <canvas
@@ -2959,11 +2985,16 @@ watch(partTabs, (tabs) => {
 .is-layout-animating .scene-layer {
   transition: transform var(--sidebar-duration) var(--sidebar-ease);
 }
-.is-layout-animating .preview-header {
+.is-layout-animating :is(.preview-header, .fixture-preview-bar) {
   transition: margin-left var(--sidebar-duration) var(--sidebar-ease);
 }
 .is-layout-animating .preview-overlays {
   transition: left var(--sidebar-duration) var(--sidebar-ease);
+}
+
+.fixture-preview-bar {
+  margin-left: var(--preview-inset, 0px); display: flex; align-items: center; padding: 5px 16px;
+  background: var(--surface-raised); border-bottom: 1px solid var(--surface-line);
 }
 
 /* Header */
@@ -2981,6 +3012,29 @@ watch(partTabs, (tabs) => {
   flex-wrap: wrap;
   box-shadow: none;
   z-index: 1;
+}
+
+/* Use the width left after the sidebar, not the outer window width. */
+.preview-header.is-reversible { container: reversible-preview-header / inline-size; }
+@container reversible-preview-header (max-width: 710px) {
+  .preview-header.is-reversible .preview-modes { gap: 6px; }
+  .preview-header.is-reversible .tab-btn { padding-inline: 7px; gap: 4px; }
+  .preview-header.is-reversible .assembly-mode-btn { padding-inline: 8px; }
+  .preview-header.is-reversible .header-actions { gap: 5px; }
+  .preview-header.is-reversible .header-actions > .action-btn { padding-inline: 7px; }
+  .preview-header.is-reversible .header-actions > .action-btn .action-label,
+  .preview-header.is-reversible .metrics-action-label { display: none; }
+}
+@container reversible-preview-header (max-width: 540px) {
+  .preview-header.is-reversible .assembly-mode-btn > :deep(span:not([aria-hidden])),
+  .preview-header.is-reversible .export-default .action-label { display: none; }
+  .preview-header.is-reversible .export-default { padding-inline: 8px; }
+}
+
+.fixture-label-short { display: none; }
+@container reversible-preview-header (max-width: 465px) {
+  .preview-header.is-reversible .fixture-label-full { display: none; }
+  .preview-header.is-reversible .fixture-label-short { display: inline; }
 }
 
 /* The 2D header keeps the layer switch and navigation quiet beside Export. */

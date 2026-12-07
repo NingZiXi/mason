@@ -285,7 +285,10 @@ async function detect(corners?: Quad, keepManual = false) {
     if (found) {
       const [top, bottom] = layers.value;
       if (!orientationChosen) {
-        const facing = suggestedPhotoFacing({ top: top.items, bottom: bottom.items });
+        const facing = suggestedPhotoFacing({
+          top: props.sharedSheet || c.value.jigPrintSide === 'top' ? top.items : [],
+          bottom: props.sharedSheet || c.value.jigPrintSide === 'bottom' ? bottom.items : [],
+        });
         if (facing !== null) photoFlipped.value = facing;
       }
       selection.value = { top: firstPhotoChoice(top.items), bottom: firstPhotoChoice(bottom.items) };
@@ -299,7 +302,8 @@ async function detect(corners?: Quad, keepManual = false) {
     worker.onmessageerror = () => onResult({ quad: corners ?? null, result: null, error: 'analysis' });
     // No reactive objects are sent. The image stays available for corner corrections.
     worker.postMessage({ image, stencilSizeX: sheet.value.x, stencilSizeY: sheet.value.y,
-      topPads: toRaw(padsFor('top')), bottomPads: toRaw(padsFor('bottom')),
+      topPads: props.sharedSheet || c.value.jigPrintSide === 'top' ? toRaw(padsFor('top')) : [],
+      bottomPads: props.sharedSheet || c.value.jigPrintSide === 'bottom' ? toRaw(padsFor('bottom')) : [],
       boardWidth: boardSize.value.width, boardHeight: boardSize.value.height, quad: corners,
     } satisfies StencilPhotoInput);
   } catch { onResult({ quad: corners ?? null, result: null, error: 'analysis' }); }
@@ -454,7 +458,8 @@ const updates = computed<StencilPlacementPlans>(() => {
     return auto && hasPhotoFacing(auto.placement, photoFlipped.value) && !auto.requiresCalibration && fits(auto.placement, side)
       ? auto.placement : null;
   };
-  return { top: eligible('top'), bottom: eligible('bottom') };
+  return { top: props.sharedSheet || c.value.jigPrintSide === 'top' ? eligible('top') : null,
+    bottom: props.sharedSheet || c.value.jigPrintSide === 'bottom' ? eligible('bottom') : null };
 });
 const samePhotoBasis = computed(() => {
   const saved = photoStore.reference, corners = quad.value;
@@ -564,7 +569,9 @@ function faceOverlays(side: JigPrintSide, index: number) {
   });
 }
 const overlayLayers = STENCIL_SIDES.map(faceOverlays);
-const overlays = computed(() => overlayLayers.flatMap(layer => layer.value));
+const displayedLayers = computed(() => props.sharedSheet ? layers.value : layers.value.filter(layer => layer.side === c.value.jigPrintSide));
+const overlays = computed(() => overlayLayers.flatMap(layer => layer.value)
+  .filter(overlay => props.sharedSheet || overlay.side === c.value.jigPrintSide));
 function overlayInteractive(side: JigPrintSide, selected: boolean) {
   return selected && canCalibrate.value && (!editor.value || editor.value.side === side);
 }
@@ -572,7 +579,7 @@ function confirmedPose(side: JigPrintSide) {
   const pose = manualConfirmed.value[side] ?? (selectedFor(side) ? null : existing(side));
   return hasPhotoFacing(pose, photoFlipped.value) ? pose : null;
 }
-const showPhotoRetry = computed(() => canCalibrate.value && !editor.value && layers.value.some(({ side, parts, items }) => {
+const showPhotoRetry = computed(() => canCalibrate.value && !editor.value && displayedLayers.value.some(({ side, parts, items }) => {
   const choice = selectedFor(side);
   return parts.length && !confirmedPose(side) && (!items.length || choice?.requiresCalibration && hasPhotoFacing(choice.placement, photoFlipped.value));
 }));
@@ -606,7 +613,7 @@ function apply() {
   photoStore.saveReference({ ...asset, quad: corners, quarter: photoQuarter.value,
     sheetX: sheet.value.x, sheetY: sheet.value.y, sides });
   const side = c.value.jigPrintSide;
-  if (!plans[side]) c.value.jigPrintSide = changes.top ? 'top' : 'bottom';
+  if (props.sharedSheet && !plans[side]) c.value.jigPrintSide = changes.top ? 'top' : 'bottom';
   close();
 }
 const signed = (v: number) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2);
@@ -709,7 +716,7 @@ const poseCaption = (p: BoardPlacement) => t('placement.photoPose', { x: signed(
           </div>
 
           <p class="face-list-label">{{ t('placement.photoBoardSides') }}</p>
-          <section v-for="group in layers" :key="group.side" class="side-results" :class="[group.side, { 'is-editing': editor?.side === group.side }]">
+          <section v-for="group in displayedLayers" :key="group.side" class="side-results" :class="[group.side, { 'is-editing': editor?.side === group.side }]">
             <div class="side-heading">
               <h3>{{ t(`placement.${group.side}Copies`) }}</h3>
               <span v-if="!busy" class="photo-status" :class="status(group.side)" role="status">

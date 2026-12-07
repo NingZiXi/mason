@@ -32,11 +32,25 @@ export function photoOutlinePath(reference: Pick<StencilPhotoReference, 'quad' |
   return `M${projected.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join('L')}Z`;
 }
 
-/** One accepted photo for this session. Keep image data separate from jig
+type PhotoScope = JigPrintSide | 'shared';
+
+/** Keep accepted photos per sheet in this session. Keep image data separate from jig
  * parameters: no disk storage, undo snapshots, worker state or URL ownership. */
 export const useStencilPhotoStore = defineStore('stencil-photo', () => {
   const config = useConfigStore();
-  const reference = shallowRef<ConfirmedStencilPhoto | null>(null);
+  const references = shallowRef<Partial<Record<PhotoScope, ConfirmedStencilPhoto>>>({});
+  const lastReference = shallowRef<ConfirmedStencilPhoto | null>(null);
+  const scope = computed<PhotoScope>(() => config.config.stencilSharedSheet && config.config.stencilPlacementEnabled
+    ? 'shared' : config.config.jigPrintSide);
+  const reference = computed(() => {
+    const current = references.value[scope.value];
+    if (current) return current;
+    // A photo that actually contains both faces can seed the separate layout;
+    // a photo of the other sheet cannot. For shared setup the most recent
+    // image is a starting point, never proof that two separate photos match.
+    const candidate = lastReference.value;
+    return candidate && (scope.value === 'shared' || candidate.sides.includes(scope.value)) ? candidate : null;
+  });
   const matchesSheet = computed(() => !!reference.value
     && reference.value.sheetX === config.config.stencilSizeX
     && reference.value.sheetY === config.config.stencilSizeY);
@@ -60,9 +74,11 @@ export const useStencilPhotoStore = defineStore('stencil-photo', () => {
       const pose = config.config.stencilPlacements[side];
       if (isValidPlacement(pose)) placements[side] = { ...pose };
     }
-    reference.value = { ...input, quad: input.quad.map(([x, y]) => [x, y]) as Quad, sides: [...input.sides], placements };
+    const saved = { ...input, quad: input.quad.map(([x, y]) => [x, y]) as Quad, sides: [...input.sides], placements };
+    lastReference.value = saved;
+    references.value = { ...references.value, [scope.value]: saved };
   }
-  function clearReference() { reference.value = null; }
+  function clearReference() { references.value = {}; lastReference.value = null; }
   watch(() => config.stencilPlacementSourceRevision, clearReference, { flush: 'sync' });
 
   return { reference, matchesSheet, confirmedPlacements, saveReference, clearReference };

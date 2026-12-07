@@ -92,6 +92,9 @@ pub struct ScadParams {
     /// Both board placements are built into one physical tray.
     #[serde(default, skip_serializing_if = "is_false")]
     pub shared_stencil_tray: bool,
+    /// Same physical pocket accepts a centred/flipped PCB for separate sheets.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reversible_jig_tray: bool,
     /// Board position on the stencil; omitted keeps the board centred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcb_placement: Option<PcbPlacement>,

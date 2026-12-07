@@ -189,7 +189,7 @@ class ComponentReliefTests(unittest.TestCase):
                         part = jg.build_insert(copy.deepcopy(p))
                         self.assertTrue(part.is_valid)
                         self.assertEqual(len(part.solids()), 1)
-                        y = 5 if enabled and side == "bottom" else -5
+                        y = 5 if side == "bottom" else -5
                         for z in (0.5, 5.5):
                             self.assertFalse(inside(part, -7, y, z))
                             self.assertFalse(inside(part, 7, y, z))

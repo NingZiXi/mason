@@ -109,3 +109,42 @@ describe('first import and preview toolbar', () => {
     }
   });
 });
+
+describe('3D fixture selection', () => {
+  it('uses a compact tab and omits the face picker for the single shared tray', async () => {
+    const pinia = createPinia();
+    const store = useConfigStore(pinia);
+    store.setJigPrinting('bottom', 'reversible');
+    const app = createSSRApp(ModelPreview).use(pinia).use(i18n);
+    app.component('ElDropdown', defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => slots.default?.() }));
+    app.component('ElSlider', {}); app.component('ElDropdownMenu', {}); app.component('ElDropdownItem', {});
+    const html = await renderToString(app);
+    const trayTab = html.match(/<button[^>]*\btab-btn\b[^>]*aria-pressed="true"[^>]*>[\s\S]*?<\/button>/)?.[0];
+    expect(trayTab).toContain(i18n.global.t('jigPrinting.sharedTrayShort'));
+    expect(trayTab).toContain(`aria-label="${i18n.global.t('jigPrinting.sharedTray')}"`);
+    expect(html).not.toContain('class="fixture-preview-bar"');
+  });
+
+  it('offers both fixture switches above the canvas while only the selected one waits for its placement', async () => {
+    const pinia = createPinia();
+    const store = useConfigStore(pinia);
+    store.config.pcbOutlinePoints = [[-20, -12], [20, -12], [20, 12], [-20, 12]];
+    store.setJigPrinting('bottom', 'separate');
+    store.config.stencilPlacementEnabled = true;
+    store.pythonDetected = true;
+    const render = () => {
+      const app = createSSRApp(ModelPreview).use(pinia).use(i18n);
+      app.component('ElDropdown', defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => slots.default?.() }));
+      app.component('ElSlider', {}); app.component('ElDropdownMenu', {}); app.component('ElDropdownItem', {});
+      return renderToString(app);
+    };
+    const bottom = await render();
+    const controls = (html: string) => html.match(/class="fixture-side-track"[^>]*>([\s\S]*?)<\/div>/)?.[1];
+    expect(controls(bottom)).toMatch(/aria-pressed="false"[\s\S]*aria-pressed="true"/);
+    expect(bottom).toContain(i18n.global.t('jigPrinting.fixtureOffsetPending'));
+    store.setJigPrinting('top');
+    const top = await render();
+    expect(controls(top)).toMatch(/aria-pressed="true"[\s\S]*aria-pressed="false"/);
+    expect(top).not.toContain(i18n.global.t('jigPrinting.fixtureOffsetPending'));
+  });
+});

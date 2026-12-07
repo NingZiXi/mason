@@ -1,4 +1,5 @@
 import type { AppConfig } from "../stores/config";
+import { isReversibleJig } from './jig-printing';
 import type { PadPolygon } from "./gerber/pads";
 import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, reliefRegionDepth, type ComponentReliefRegion } from './component-relief';
 import { activeBoardPlacement, enginePlacement, peerBoardPlacement, placementGeometryKey, sharedStencilTrayPlacements } from './stencil-placement';
@@ -23,7 +24,7 @@ export function modelReliefGeometry(c: AppConfig) {
   if (c.appMode !== 'jig' || !c.componentReliefEnabled) return null;
   const normalize = (regions: AppConfig['componentReliefRegions']['top']) =>
     regions.map(region => reliefGeometry(region, c.componentReliefDepth));
-  return sharedStencilTrayPlacements(c)
+  return sharedStencilTrayPlacements(c) || isReversibleJig(c)
     ? ['shared-tray', normalize(c.componentReliefRegions.top), normalize(c.componentReliefRegions.bottom)]
     : [c.jigPrintSide, normalize(activeReliefRegions(c))];
 }
@@ -48,7 +49,7 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
       c.appMode === 'jig' && c.ejectSlotWidth > 0 ? c.ejectHoleDiameter : 0,
       c.cornerScrewD, c.postClearance, c.periScrewD, c.outerCornerRadius, c.stencilLip, c.windowGap],
     notch: [c.pryNotchSides, c.pryNotchScale],
-    placement: placementGeometryKey(c),
+    placement: [placementGeometryKey(c), c.appMode === 'jig' && !sharedStencilTrayPlacements(c) ? c.jigPrintSide : null, isReversibleJig(c)],
     relief: modelReliefGeometry(c),
     stencil: [c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius, c.stencilFrameShape, c.pocketClearance,
       c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,
@@ -59,8 +60,10 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
 }
 export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop), bottom = enginePads(c.stencilPadsBottom)) {
   const pair = sharedStencilTrayPlacements(c);
-  const placement = pair?.top ?? (c.appMode === 'jig' ? activeBoardPlacement(c) : null);
-  const peer = pair?.bottom ?? (placement ? peerBoardPlacement(c) : null);
+  const reversible = isReversibleJig(c);
+  const reversiblePlacement = (side: 'top' | 'bottom') => activeBoardPlacement({ ...c, jigPrintSide: side });
+  const placement = reversible ? reversiblePlacement('top') : pair?.top ?? (c.appMode === 'jig' ? activeBoardPlacement(c) : null);
+  const peer = reversible ? reversiblePlacement('bottom') : pair?.bottom ?? (placement ? peerBoardPlacement(c) : null);
   return {
     pcb_size_x: c.pcbSizeX,
     pcb_size_y: c.pcbSizeY,
@@ -81,9 +84,10 @@ export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop)
     insert_height: effectiveInsertHeight(c),
     component_relief_enabled: c.appMode === 'jig' && c.componentReliefEnabled,
     component_relief_depth: c.componentReliefDepth,
-    component_relief_regions: pair && c.componentReliefEnabled ? c.componentReliefRegions.top : activeReliefRegions(c),
-    component_relief_regions_peer: pair && c.componentReliefEnabled ? c.componentReliefRegions.bottom : [],
-    jig_print_side: pair ? 'top' as const : effectiveJigPrintSide(c),
+    component_relief_regions: (pair || reversible) && c.componentReliefEnabled ? c.componentReliefRegions.top : activeReliefRegions(c),
+    component_relief_regions_peer: (pair || reversible) && c.componentReliefEnabled ? c.componentReliefRegions.bottom : [],
+    jig_print_side: pair || reversible ? 'top' as const : effectiveJigPrintSide(c),
+    reversible_jig_tray: reversible,
     shared_stencil_tray: !!pair,
     pcb_placement: enginePlacement(placement, !!pair),
     pcb_placement_peer: enginePlacement(peer, !!pair),
@@ -169,7 +173,7 @@ export function scadPartHash(params: ReturnType<typeof buildScadParams>, part: s
     return (!key.startsWith("stencil_") || ["stencil_size_x", "stencil_size_y", "stencil_lip", "stencil_corner_radius", "stencil_frame_width", "stencil_frame_shape"].includes(key))
       && key !== "pad_shrink" && !unusedJigInputs.has(key);
   })), keys?.outline ?? JSON.stringify(pcb_outline_points),
-  (stencil || part === 'insert') ? keys?.holes ?? JSON.stringify(pcb_outline_holes) : '',
+  (stencil || part === 'insert' || params.reversible_jig_tray) ? keys?.holes ?? JSON.stringify(pcb_outline_holes) : '',
   part === 'stencil_top' ? keys?.top ?? JSON.stringify(stencil_pads_top) : '',
   part === 'stencil_bottom' ? keys?.bottom ?? JSON.stringify(stencil_pads_bottom) : '');
 }

@@ -60,6 +60,7 @@ from shapely.geometry import LineString as ShapelyLineString
 from shapely.geometry.polygon import orient as shapely_orient
 from shapely.errors import ShapelyError
 from shapely.ops import unary_union as shapely_union
+from shapely.affinity import rotate as shapely_rotate
 from shapely.affinity import scale as shapely_scale_aff
 from shapely.affinity import translate as shapely_translate
 from shapely.strtree import STRtree
@@ -283,6 +284,8 @@ def rounded_rect_poly(minx, miny, maxx, maxy, r):
 
 def _pcb_slot_poly(p):
     """The manufacturing slot: repaired board outline plus assembly clearance."""
+    if "_reversible_slot" in p:
+        return p["_reversible_slot"], True
     outline = p.get("pcb_outline_points", [])
     is_shaped = len(outline) >= 3
     if is_shaped:
@@ -731,14 +734,23 @@ def _jig_placed_params(p):
     shared_tray = p.get("shared_stencil_tray", False)
     if not isinstance(shared_tray, bool):
         raise ValueError("共用托盘开关必须为布尔值")
+    reversible = p.get("reversible_jig_tray", False)
+    if not isinstance(reversible, bool) or (shared_tray and reversible):
+        raise ValueError("共用托盘模式不正确")
     if shared_tray:
         return _shared_tray_params(p)
+    if reversible:
+        return _reversible_tray_params(p)
     result = _jig_component_params(p)
     placement = _board_placement(p)
     peer = _board_placement(p, "pcb_placement_peer")
     if placement is None:
         if peer is not None:
             raise ValueError("共用钢网时必须设置当前刷锡面的 PCB 位置")
+        if p.get("jig_print_side") == "bottom" and not p.get("component_relief_enabled", False):
+            return dict(result,
+                        pcb_outline_points=[[x, -y] for x, y in p.get("pcb_outline_points", [])],
+                        pcb_outline_holes=[[[x, -y] for x, y in ring] for ring in p.get("pcb_outline_holes", [])])
         return result
     result = dict(result)
     side = p.get("jig_print_side", "top")
@@ -809,6 +821,33 @@ def _shared_tray_params(p):
     top["insert_height"] = bottom["insert_height"] = total_h
     top["_other_tray_pocket"] = bottom
     return top
+
+
+def _reversible_tray_params(p):
+    """One seating pocket for two orientations of a board and two separate sheets."""
+    side = p.get("jig_print_side", "top")
+    if side not in ("top", "bottom"):
+        raise ValueError("刷锡面必须为 top 或 bottom")
+    inputs = [(p.get("pcb_placement"), p.get("component_relief_regions", [])),
+              (p.get("pcb_placement_peer"), p.get("component_relief_regions_peer", []))]
+    if side == "bottom":
+        inputs.reverse()
+    faces = [_jig_placed_params(dict(p, reversible_jig_tray=False, jig_print_side=face,
+                                   pcb_placement=placement, pcb_placement_peer=None,
+                                   component_relief_regions=regions))
+             for face, (placement, regions) in zip(("top", "bottom"), inputs)]
+    slots = [_pcb_slot_poly(face)[0] for face in faces]
+    common = slots[0].union(slots[1])
+    if common.geom_type != "Polygon" or common.interiors or slots[0].intersection(slots[1]).area <= 1e-6:
+        raise ValueError("正反两面的定位无法共用同一 PCB 槽，请调整对位或改用两套独立夹具")
+    height = max(face["insert_height"] for face in faces)
+    for face in faces:
+        face["insert_height"] = height
+    # An off-centre pose needs a common window measured from the frame centre.
+    # A centred pair keeps the geometry of the original centred clamp.
+    return dict(faces[0], _reversible_slot=common, _reversible_faces=faces,
+                pcb_placed=any(face.get("pcb_placed", False) for face in faces),
+                insert_height=height)
 
 
 def _requested_eject_hole_diameter(requested):
@@ -1195,6 +1234,10 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None, tray_geometry
     through_footprint = pockets_by_depth.get(None)
     if through_footprint:
         _validate_insert_connectivity(p, eject_hole, shapely_union(through_footprint))
+    return (relief if pockets else None), _relief_cut_layers(pockets_by_depth)
+
+
+def _relief_cut_layers(pockets_by_depth):
     # Tools with different floors must not overlap: an OCC compound of
     # intersecting prisms can leave internal faces. Through cuts take priority,
     # then give each remaining XY area only to its deepest blind pocket.
@@ -1209,7 +1252,7 @@ def _component_relief_layout(p, eject_hole=None, pry_notches=None, tray_geometry
         if not exposed.is_empty and exposed.area >= 1e-6:
             layers.append((depth, exposed))
         covered = footprint if covered is None else covered.union(footprint)
-    return (relief if pockets else None), layers
+    return layers
 
 
 def _component_relief_geometry(p, eject_hole=None, pry_notches=None):
@@ -1222,8 +1265,78 @@ def _has_overhang(p):
         region.get("overhang", False) for region in p.get("component_relief_regions", ()))
 
 
+def _reversible_pocket_layout(p, slot, platter, window):
+    faces = p["_reversible_faces"]
+    slots = [_pcb_slot_poly(face)[0] for face in faces]
+    eject = _eject_hole_geometry(slot, p.get("eject_slot_width", 22.0), p.get("eject_hole_diameter", 0))
+    notches = _insert_pry_notches(p, slot, platter)
+    holes = [hole for face in faces for hole in _insert_board_holes(face)]
+    pockets_by_depth = {}
+    exterior_cuts = []
+    overhang = False
+    for face in faces:
+        relief, layers = _component_relief_layout(face, eject, notches, tray_geometry=(slot, platter, window))
+        for depth, pocket in layers:
+            pockets_by_depth.setdefault(depth, []).append(pocket)
+        if _has_overhang(face):
+            overhang = True
+            exterior_cuts.append(relief.difference(slot))
+    layers = _relief_cut_layers(pockets_by_depth)
+    through = [pocket for depth, pocket in layers if depth is None]
+    _validate_insert_connectivity(p, eject, extra_cuts=[*holes, *through])
+
+    datum = p["insert_height"] - p["pcb_thickness"]
+    footprint = _insert_support_footprint(p, platter)
+    obstacles = [*holes, *(pocket for _, pocket in layers)]
+    wall_openings = [*holes, *exterior_cuts]
+    if eject is not None:
+        obstacles.append(eject)
+        wall_openings.append(eject)
+    if notches[0] < datum - 1e-6:
+        obstacles.extend(notches[1])
+    if notches[0] <= datum + 1e-6:
+        wall_openings.extend(notches[1])
+    all_cuts = shapely_union(obstacles)
+    extra_openings = shapely_union(wall_openings)
+    common_opening = slot.union(extra_openings).buffer(1e-6)
+    clearance = p["pcb_pocket_clearance"]
+    for face, original_slot in zip(faces, slots):
+        outline = face.get("pcb_outline_points", [])
+        shell = (ShapelyPolygon(outline).buffer(0) if len(outline) >= 3 else
+                 shapely_box(-p["pcb_size_x"] / 2, -p["pcb_size_y"] / 2, p["pcb_size_x"] / 2, p["pcb_size_y"] / 2))
+        voids = [ShapelyPolygon(ring).buffer(0) for ring in face.get("pcb_outline_holes", []) if len(ring) >= 3]
+        # Check support in each seating orientation after applying every floor cut.
+        support = shell.difference(shapely_union(voids)).difference(all_cuts)
+        if footprint is not None:
+            support = support.intersection(footprint)
+        if support.buffer(-SHARED_SLOT_WALL / 2 + 1e-6).is_empty:
+            raise ValueError("共用托盘在其中一面没有足够的 PCB 承托，请调整开孔或改用两套独立夹具")
+        original_opening = original_slot.buffer(1e-6)
+        if common_opening.equals(original_opening):
+            continue
+        # Probe in-plane play beyond the intended manufacturing clearance.
+        # Use the whole board silhouette, including its nonrectangular edges.
+        distance = max(0.0, clearance) + 0.1
+        def permits_new_motion(moved):
+            return common_opening.covers(moved) and not original_opening.covers(moved)
+
+        min_x, min_y, max_x, max_y = shell.bounds
+        radius = math.hypot(max_x - min_x, max_y - min_y) / 2
+        angle_limit = math.degrees(math.atan2(distance, radius))
+        if any(permits_new_motion(shapely_rotate(shell, angle)) for angle in (-angle_limit, angle_limit)):
+            raise ValueError("合并槽让 PCB 在其中一面可以转动，请调整定位或改用两套独立夹具")
+        for i in range(32):
+            angle = i * math.tau / 32
+            moved = shapely_translate(shell, distance * math.cos(angle), distance * math.sin(angle))
+            if permits_new_motion(moved):
+                raise ValueError("合并槽让 PCB 在其中一面可以滑动，请调整定位或改用两套独立夹具")
+    return slot, holes, eject, notches, layers, overhang
+
+
 def _tray_pocket_layouts(p, slot_poly, platter_poly, window_poly):
     """The exact pocket cut footprints shared by preflight and CAD."""
+    if "_reversible_faces" in p:
+        return [_reversible_pocket_layout(p, slot_poly, platter_poly, window_poly)]
     other = p.get("_other_tray_pocket")
     eject_d = p.get("eject_hole_diameter", 0)
     eject_w = p.get("eject_slot_width", 22.0)
@@ -1299,7 +1412,7 @@ def validate_component_relief(p):
         slot_poly, platter_poly, window_poly, _ = get_polys(normalized)
         _tray_pocket_layouts(normalized, slot_poly, platter_poly, window_poly)
         return {"valid": True}
-    except ValueError as error:
+    except (ValueError, ShapelyError) as error:
         return {"valid": False, "error": str(error)}
 
 
@@ -1647,7 +1760,7 @@ def build_insert(p):
         part = part - bore.moved(bd.Location((x, y, post_h / 2)))
 
     shared = p.get("_other_tray_pocket") is not None
-    if (shared or _has_overhang(p)) and (len(part.solids()) != 1 or not part.is_valid):
+    if (shared or "_reversible_faces" in p or _has_overhang(p)) and (len(part.solids()) != 1 or not part.is_valid):
         label = "双槽托盘" if shared else "托盘"
         raise ValueError(f"{label}没有形成完整实体，请调整 PCB 位置、避空、顶出孔或取放缺口")
     return part

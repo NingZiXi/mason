@@ -68,6 +68,7 @@ interface ReliefConfig {
   /** A board placed on the stencil is also generated for its printing side. */
   stencilPlacementEnabled?: boolean;
   stencilSharedSheet?: boolean;
+  jigTrayMode?: 'single' | 'separate' | 'reversible';
   stencilPlacements?: StencilPlacementPlans;
 }
 
@@ -82,7 +83,8 @@ export function effectiveInsertHeight(config: ReliefConfig): number {
     appMode: config.appMode, jigPrintSide: config.jigPrintSide, stencilSharedSheet: config.stencilSharedSheet,
     stencilPlacementEnabled: true, stencilPlacements: config.stencilPlacements,
   });
-  const regions = config.componentReliefEnabled && pair
+  const regions = config.appMode === 'jig' && config.componentReliefEnabled
+    && (pair || (!(config.stencilPlacementEnabled && config.stencilSharedSheet) && config.jigTrayMode === 'reversible'))
     ? [...config.componentReliefRegions.top, ...config.componentReliefRegions.bottom] : activeReliefRegions(config);
   const range = reliefDepthRange(regions, config.componentReliefDepth);
   return range
@@ -91,8 +93,7 @@ export function effectiveInsertHeight(config: ReliefConfig): number {
 }
 
 export function effectiveJigPrintSide(config: ReliefConfig): JigPrintSide {
-  return config.appMode === 'jig' && (config.componentReliefEnabled || config.stencilPlacementEnabled)
-    ? config.jigPrintSide : 'top';
+  return config.appMode === 'jig' ? config.jigPrintSide : 'top';
 }
 
 /** Flip about the board X axis, matching the tray, its holes and both pad masks. */

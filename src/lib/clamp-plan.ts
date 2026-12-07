@@ -1,5 +1,5 @@
 import { platterHalfXY, windowHalfXY, type AppConfig } from '../stores/config';
-import type { JigPrintSide } from './component-relief';
+import { orientBoardRing, type JigPrintSide } from './component-relief';
 import { activeBoardPlacement, boardOutlineForPlacement, frameContactAllowance, isValidPlacement, placeBoardRing,
   sharedSlotProfile, sharedStencilSheetActive, STENCIL_SIDES, type BoardPlacement } from './stencil-placement';
 
@@ -55,5 +55,6 @@ export function clampBoardPaths(c: AppConfig): Array<{ side: JigPrintSide | null
   }
   const pose = activeBoardPlacement(c);
   return [{ side: null, path: pose ? placedPath(c.jigPrintSide, pose)
-    : pcbPlanPath(c.pcbOutlinePoints, c.pcbOutlineHoles, c.pcbSizeX, c.pcbSizeY) }];
+    : pcbPlanPath(orientBoardRing(c.pcbOutlinePoints, c.jigPrintSide),
+      c.pcbOutlineHoles.map(ring => orientBoardRing(ring, c.jigPrintSide)), c.pcbSizeX, c.pcbSizeY) }];
 }

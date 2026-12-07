@@ -1,7 +1,8 @@
 import type { AppConfig } from '../stores/config';
+import { exportsBothJigSides, isSeparateJig, jigConfigForSide } from './jig-printing';
 import type { ModelExportPart } from './model-export';
 import { activeReliefRegions } from './component-relief';
-import { activeBoardPlacement, sharedStencilSheetActive, stencilPlacementStatus, type StencilPlacementStatus } from './stencil-placement';
+import { activeBoardPlacement, sharedStencilSheetActive, stencilPlacementStatus, isValidPlacement, STENCIL_SIDES, type StencilPlacementStatus } from './stencil-placement';
 
 export type PlacementExportStatus = StencilPlacementStatus | 'photo-size-changed';
 
@@ -12,46 +13,64 @@ export function exportReadiness(source: {
   gerberOutlineSource: 'gerber' | 'pads-bounds' | null;
   outlineEstimateReviewed: boolean;
   stencilSizeReviewed: boolean;
+  allJigStencilSizesReviewed?: boolean;
   stencilPlacementHasDrafts?: boolean;
   config: AppConfig;
 }, hasData: boolean, photoSizeMismatch = false): PlacementExportStatus | 'importing' | 'empty' | 'outline' | 'sheet' {
   if (source.gerberImporting) return 'importing';
   if (!hasData) return 'empty';
   if (source.gerberOutlineSource === 'pads-bounds' && !source.outlineEstimateReviewed) return 'outline';
-  if (source.config.appMode === 'jig' && !source.stencilSizeReviewed) return 'sheet';
+  if (source.config.appMode === 'jig' && !(source.allJigStencilSizesReviewed ?? source.stencilSizeReviewed)) return 'sheet';
   return placementExportStatus(source, photoSizeMismatch);
 }
 
 /** Pending offsets in either editing panel take precedence over saved poses. */
 export function placementExportStatus(source: { config: AppConfig; stencilPlacementHasDrafts?: boolean },
-  photoSizeMismatch = false): PlacementExportStatus {
+  photoSizeMismatch = false, activeFixtureOnly = false): PlacementExportStatus {
   const { config } = source;
+  if (isSeparateJig(config)) {
+    const selected = fixturePlacementStatus(config);
+    if (selected === 'incomplete' && photoSizeMismatch) return 'photo-size-changed';
+    if (activeFixtureOnly || selected !== 'ready') return selected;
+    return fixturePlacementStatus(jigConfigForSide(config, config.jigPrintSide === 'top' ? 'bottom' : 'top'));
+  }
   const shared = sharedStencilSheetActive(config);
-  const status = source.stencilPlacementHasDrafts && shared ? 'incomplete' : stencilPlacementStatus(config);
+  const multi = exportsBothJigSides(config);
+  let status = source.stencilPlacementHasDrafts && shared ? 'incomplete' : stencilPlacementStatus(config);
+  if (multi && status === 'ready') status = stencilPlacementStatus({ ...config, jigPrintSide: config.jigPrintSide === 'top' ? 'bottom' : 'top' });
+  if (multi && config.stencilPlacementEnabled && STENCIL_SIDES.some(side => !isValidPlacement(config.stencilPlacements[side])) && status === 'ready') status = 'incomplete';
   // A changed size has no confirmation until the user calibrates again or
   // explicitly sets a new position. Do not silently use a centred fallback.
   if (photoSizeMismatch && config.appMode === 'jig' && config.stencilPlacementEnabled
-    && (shared ? status === 'incomplete' : !activeBoardPlacement(config))) return 'photo-size-changed';
+    && (shared || multi ? status === 'incomplete' : !activeBoardPlacement(config))) return 'photo-size-changed';
   return status;
+}
+
+export function fixturePlacementStatus(config: AppConfig): StencilPlacementStatus {
+  if (config.stencilPlacementEnabled && !activeBoardPlacement(config)) return 'incomplete';
+  return stencilPlacementStatus(config);
 }
 
 /** One slot may print onto an unpopulated underside. With relief enabled,
  * an empty plan for the entire tray still requires a relief or turning it off. */
 export function jigReliefReady(config: AppConfig): boolean {
   if (config.appMode !== 'jig' || !config.componentReliefEnabled) return true;
-  if (!sharedStencilSheetActive(config)) return activeReliefRegions(config).length > 0;
+  if (!sharedStencilSheetActive(config) && !exportsBothJigSides(config)) return activeReliefRegions(config).length > 0;
   return config.componentReliefRegions.top.length > 0 || config.componentReliefRegions.bottom.length > 0;
 }
 
 /** CAD checks the same physical tray, including collisions and support for
  * both pockets, before opening the export transaction. */
 export async function firstInvalidJigTray(
-  parts: readonly (Pick<ModelExportPart, 'name' | 'rust'> & { params: Record<string, unknown> })[],
+  parts: readonly (Pick<ModelExportPart, 'name' | 'rust' | 'jigSide'> & { params: Record<string, unknown> })[],
   validate: (params: Record<string, unknown>) => Promise<{ valid: boolean; error?: string }>,
   active: () => boolean = () => true,
-): Promise<{ part: ModelExportPart['name']; error?: string } | null> {
-  const tray = parts.find(part => part.rust === 'pcb_insert');
-  if (!tray || !active()) return null;
-  const result = await validate(tray.params);
-  return active() && !result.valid ? { part: tray.name, error: result.error } : null;
+): Promise<{ part: ModelExportPart['name']; side?: ModelExportPart['jigSide']; error?: string } | null> {
+  for (const tray of parts) {
+    if (!active()) return null;
+    if (tray.rust !== 'pcb_insert') continue;
+    const result = await validate(tray.params);
+    if (active() && !result.valid) return { part: tray.name, ...(tray.jigSide ? { side: tray.jigSide } : {}), error: result.error };
+  }
+  return null;
 }

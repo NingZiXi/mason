@@ -1,4 +1,6 @@
 import type { AppConfig } from '../stores/config';
+import type { JigPrintSide } from './component-relief';
+import { exportsBothJigSides, isReversibleJig, jigConfigForSide } from './jig-printing';
 import { buildScadParams, previewPartParams } from './model-params';
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -10,17 +12,30 @@ export interface ModelExportPart {
   name: ModelPartName;
   rust: string;
   filename: string;
+  jigSide?: JigPrintSide | 'shared';
   params?: Record<string, unknown>;
   bytes?: ArrayBuffer;
 }
 
 /** The confirmation and the writer use the same ordered list, independent of the visible tab. */
-export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', hasTop: boolean, hasBottom: boolean): ModelExportPart[] {
-  if (mode === 'jig') return [
-    { name: 'base', rust: 'base', filename: `jig_base.${fmt}` },
-    { name: 'insert', rust: 'pcb_insert', filename: `jig_pcb_insert.${fmt}` },
-    { name: 'cover', rust: 'top_cover', filename: `jig_top_cover.${fmt}` },
-  ];
+export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', hasTop: boolean, hasBottom: boolean,
+  jig?: Pick<AppConfig, 'appMode' | 'jigTrayMode' | 'stencilSharedSheet' | 'stencilPlacementEnabled'>): ModelExportPart[] {
+  if (mode === 'jig') {
+    if (jig && exportsBothJigSides(jig)) {
+      const reversible = isReversibleJig(jig);
+      const parts = (['top', 'bottom'] as const).flatMap(jigSide => [
+        { name: 'base' as const, rust: 'base', filename: `jig_${jigSide}_base.${fmt}`, jigSide },
+        ...(!reversible ? [{ name: 'insert' as const, rust: 'pcb_insert', filename: `jig_${jigSide}_pcb_insert.${fmt}`, jigSide }] : []),
+        { name: 'cover' as const, rust: 'top_cover', filename: `jig_${jigSide}_top_cover.${fmt}`, jigSide },
+      ]);
+      return reversible ? [...parts, { name: 'insert', rust: 'pcb_insert', filename: `jig_shared_pcb_insert.${fmt}`, jigSide: 'shared' }] : parts;
+    }
+    return [
+      { name: 'base', rust: 'base', filename: `jig_base.${fmt}` },
+      { name: 'insert', rust: 'pcb_insert', filename: `jig_pcb_insert.${fmt}` },
+      { name: 'cover', rust: 'top_cover', filename: `jig_top_cover.${fmt}` },
+    ];
+  }
   const parts: ModelExportPart[] = [];
   if (hasTop || !hasBottom) parts.push({ name: 'stencil_top', rust: 'stencil_top', filename: `stencil_top.${fmt}` });
   if (hasBottom) parts.push({ name: 'stencil_bottom', rust: 'stencil_bottom', filename: `stencil_bottom.${fmt}` });
@@ -35,8 +50,15 @@ type CapturedModelExportPart = ModelExportPart & { params: ExportParams };
 export function captureModelExportParts(config: AppConfig, plan: readonly ModelExportPart[],
   cachedPart?: (part: ModelPartName, params: ExportParams) => ArrayBuffer | undefined): CapturedModelExportPart[] {
   const params = config.appMode === 'jig' ? buildScadParams(config, [], []) : buildScadParams(config);
+  const perFace = new Map<JigPrintSide, ExportParams>();
   return plan.map(part => {
-    const snapshot: ExportParams = JSON.parse(JSON.stringify(previewPartParams(params, part.name)));
+    let sideParams = params;
+    if (!params.reversible_jig_tray && (part.jigSide === 'top' || part.jigSide === 'bottom')) {
+      const side = part.jigSide;
+      sideParams = perFace.get(side) ?? buildScadParams(jigConfigForSide(config, side), [], []);
+      perFace.set(side, sideParams);
+    }
+    const snapshot: ExportParams = JSON.parse(JSON.stringify(previewPartParams(sideParams, part.name)));
     const bytes = cachedPart?.(part.name, snapshot);
     return { ...part, params: snapshot, ...(bytes ? { bytes } : {}) };
   });
@@ -46,7 +68,7 @@ interface Transaction { token: string; directory: string }
 export type ExportPhase = 'begin' | 'write' | 'commit';
 
 export type ModelExportProgress =
-  | { phase: 'write'; part: ModelExportPart['name']; current: number; total: number }
+  | { phase: 'write'; part: ModelExportPart['name']; side?: ModelExportPart['jigSide']; current: number; total: number }
   | { phase: 'commit' };
 
 export class ModelExportError extends Error {
@@ -59,6 +81,7 @@ export class ModelExportError extends Error {
     readonly total: number,
     readonly cancelled: boolean,
     readonly cleanupError?: unknown,
+    readonly failedSide?: ModelExportPart['jigSide'],
   ) {
     super(originalError instanceof Error ? originalError.message : String(originalError));
   }
@@ -79,6 +102,7 @@ export async function exportModels(options: {
   let transaction: Transaction | undefined;
   let phase: ExportPhase = 'begin';
   let failedPart: ModelExportPart['name'] | undefined;
+  let failedSide: ModelExportPart['jigSide'];
   let completed = 0;
   let cancelled = false;
   const checkActive = () => {
@@ -99,8 +123,9 @@ export async function exportModels(options: {
     const separator = transaction.directory.includes('\\') ? '\\' : '/';
     for (const part of options.parts) {
       failedPart = part.name;
+      failedSide = part.jigSide;
       checkActive();
-      options.onProgress?.({ phase: 'write', part: part.name, current: completed + 1, total: options.parts.length });
+      options.onProgress?.({ phase: 'write', part: part.name, ...(part.jigSide ? { side: part.jigSide } : {}), current: completed + 1, total: options.parts.length });
       const path = `${transaction.directory}${separator}${part.filename}`;
       if (part.bytes) {
         await options.invoke('write_file_bytes', { path, bytes: part.bytes });
@@ -114,6 +139,7 @@ export async function exportModels(options: {
     }
     phase = 'commit';
     failedPart = undefined;
+    failedSide = undefined;
     checkActive();
     options.onProgress?.({ phase: 'commit' });
     const directory = await options.invoke<string>('commit_model_export', { token: transaction.token });
@@ -127,6 +153,6 @@ export async function exportModels(options: {
       try { await options.invoke('abort_model_export', { token: transaction.token }); }
       catch (error) { cleanupError = error; }
     }
-    throw new ModelExportError(originalError, phase, failedPart, completed, options.parts.length, cancelled, cleanupError);
+    throw new ModelExportError(originalError, phase, failedPart, completed, options.parts.length, cancelled, cleanupError, failedSide);
   }
 }

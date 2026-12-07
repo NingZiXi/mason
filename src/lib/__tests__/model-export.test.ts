@@ -186,3 +186,32 @@ describe('model export transactions', () => {
     expect(invoke.mock.calls.some(call => call[0] === 'abort_model_export')).toBe(false);
   });
 });
+
+describe('ordinary jig printing scope', () => {
+  it('exports both orientations as six independently named parts', () => {
+    const cfg = { ...DEFAULT, jigTrayMode: 'separate' as const, jigPrintSide: 'bottom' as const };
+    const parts = captureModelExportParts(cfg, modelExportPlan('jig', 'stl', true, true, cfg));
+    expect(parts.map(part => part.filename)).toEqual([
+      'jig_top_base.stl', 'jig_top_pcb_insert.stl', 'jig_top_top_cover.stl',
+      'jig_bottom_base.stl', 'jig_bottom_pcb_insert.stl', 'jig_bottom_top_cover.stl',
+    ]);
+    expect(parts.map(part => part.params.jig_print_side)).toEqual(['top', 'top', 'top', 'bottom', 'bottom', 'bottom']);
+  });
+
+  it('keeps the existing single-file names when exporting only the bottom fixture', () => {
+    const cfg = { ...DEFAULT, jigPrintSide: 'bottom' as const };
+    const parts = captureModelExportParts(cfg, modelExportPlan('jig', 'stl', false, true, cfg));
+    expect(parts.map(part => part.filename)).toEqual(['jig_base.stl', 'jig_pcb_insert.stl', 'jig_top_cover.stl']);
+    expect(parts.every(part => part.params.jig_print_side === 'bottom' && !part.params.component_relief_enabled)).toBe(true);
+  });
+
+  it('exports one universal tray and both pairs of frames', () => {
+    const cfg = { ...DEFAULT, jigTrayMode: 'reversible' as const, jigPrintSide: 'bottom' as const };
+    const parts = captureModelExportParts(cfg, modelExportPlan('jig', 'step', true, true, cfg));
+    expect(parts.map(part => part.filename)).toEqual([
+      'jig_top_base.step', 'jig_top_top_cover.step', 'jig_bottom_base.step', 'jig_bottom_top_cover.step', 'jig_shared_pcb_insert.step',
+    ]);
+    expect(parts.filter(part => part.rust === 'pcb_insert')).toHaveLength(1);
+    expect(parts.every(part => part.params.reversible_jig_tray)).toBe(true);
+  });
+});

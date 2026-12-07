@@ -223,6 +223,63 @@ watch([guide, () => props.active], ([element, active], _, onCleanup) => {
       </g>
       <path class="dimension dimension-reveal" d="M79 45h31m-3-3 3 3-3 3" />
     </g>
+    <g v-else-if="topic === 'jigPrintFace'">
+      <!-- Side view: the stencil is always above the board. Shapes identify
+           the same two PCB faces before and after flipping. -->
+      <g v-for="(x, face) in [11, 101]" :key="x" :transform="`translate(${x} 0)`">
+        <path class="fixture-tray" d="M0 27h6v14h36V27h6v22H0z" />
+        <path class="metal" d="M0 21h48v4H0z" />
+        <g transform="translate(24 33)">
+          <g :class="face ? 'motion print-face-flip' : undefined">
+            <rect class="pcb" x="-17" y="-3" width="34" height="6" rx="1.2" />
+            <path :class="face ? 'guide-line' : 'dimension'" d="M-12-4h6m3 0h6m3 0h6" />
+            <path :class="face ? 'dimension' : 'guide-line'" d="M-7 4h14" />
+          </g>
+        </g>
+        <path class="dimension dimension-reveal" :style="face ? 'animation-delay:.42s' : undefined"
+          d="M16 14h16m-4-3 4 3-4 3" />
+      </g>
+      <path class="guide-line" d="M69 34a11 9 0 1 1 21-3m-4-2 4 3 3-4" />
+    </g>
+    <g v-else-if="topic === 'jigFixtureLayout'">
+      <!-- Left: two complete fixtures. Right: two frames can seat on one tray. -->
+      <path class="guide-line" d="M80 8v44" />
+      <g v-for="x in [7, 43]" :key="x" :transform="`translate(${x} 0)`">
+        <rect class="fixture-tray" y="42" width="29" height="8" rx="2" />
+        <g class="motion" style="--start:translateY(-7px)">
+          <rect class="plate" y="30" width="29" height="8" rx="2" />
+          <path class="dimension" d="M2 27h25" />
+          <rect class="metal" y="16" width="29" height="8" rx="2" />
+        </g>
+      </g>
+      <g v-for="x in [89, 128]" :key="x" :transform="`translate(${x} 0)`">
+        <g class="motion" style="--start:translateY(-7px)">
+          <rect class="plate" y="23" width="24" height="7" rx="2" />
+          <path class="dimension" d="M2 20h20" />
+          <rect class="metal" y="10" width="24" height="7" rx="2" />
+        </g>
+      </g>
+      <path class="guide-line reveal" d="M101 33v3l19 5 20-5v-3m-20 8v4" />
+      <rect class="fixture-tray" x="102" y="45" width="37" height="8" rx="2" />
+    </g>
+    <g v-else-if="topic === 'jigSeparateSettings' || topic === 'jigSharedSettings'" :key="topic">
+      <!-- Two views of the PCB. The equal outlines and dimension marks on a
+           shared tray describe the common interface, not two separate slots. -->
+      <path v-if="topic === 'jigSeparateSettings'" class="guide-line" d="M80 8v44" />
+      <path v-else class="guide-line reveal" d="M68 30h24m-21-3-3 3 3 3m18-6 3 3-3 3" />
+      <g v-for="(x, face) in [22, 96]" :key="x" :transform="`translate(${x} 0)`">
+        <rect :class="topic === 'jigSharedSettings' ? 'fixture-tray' : face ? 'plate' : 'metal'"
+          :x="topic === 'jigSeparateSettings' && face ? -8 : 0" y="17"
+          :width="topic === 'jigSeparateSettings' && face ? 58 : 42" height="25" rx="3" />
+        <g class="motion" :style="{ '--start': `translateX(${face ? 5 : -5}px)` }">
+          <path v-if="face" class="pcb" d="M8 23h20l6 6v7H8z" />
+          <path v-else class="pcb" d="M8 23h26v13H14l-6-6z" />
+          <rect class="well" :x="face ? 22 : 14" y="27" width="6" height="5" rx="1" />
+        </g>
+      </g>
+      <path v-if="topic === 'jigSharedSettings'" class="dimension dimension-reveal"
+        d="M22 50h42m-42-3v6m42-6v6m32-3h42m-42-3v6m42-6v6M77 48h6m-6 4h6" />
+    </g>
     <g v-else-if="topic === 'placementShared'">
       <!-- Both aperture groups arrive at their own slot on a single sheet. -->
       <rect class="metal" x="22" y="7" width="116" height="46" rx="3" />
@@ -441,6 +498,15 @@ watch([guide, () => props.active], ([element, active], _, onCleanup) => {
 }
 @keyframes merge-source { 0%, 22% { opacity: 1; } 74%, 100% { opacity: 0; } }
 .guide:not(.is-playing) :is(.motion, .reveal, .dimension-reveal) { animation-play-state: paused; }
+.print-face-flip { transform-box: view-box; transform-origin: 0 0; animation-name: print-face-flip; }
+@keyframes print-face-flip {
+  0%, 24% { transform: scaleY(1); }
+  48% { transform: scaleY(.06); }
+  76%, 100% { transform: scaleY(-1); }
+}
+/* Keep the bottom face facing up in the static version too. */
+@media (prefers-reduced-motion: reduce) { .print-face-flip { transform: scaleY(-1); } }
+.fixture-tray { fill: var(--pcb-fill); stroke: var(--pcb-ink); }
 .placement-reference { stroke: var(--text-secondary); stroke-opacity: .58; }
 .placement-axis { stroke: var(--text-secondary); stroke-width: 1.1; }
 .placement-outline { fill-opacity: .66; }

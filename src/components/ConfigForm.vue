@@ -9,6 +9,7 @@ import { focusParameterControl } from "../lib/focus-parameter-control";
 import InlineHelp from "./InlineHelp.vue";
 import ClampPlanPreview from "./ClampPlanPreview.vue";
 import SlidingIndicator from "./SlidingIndicator.vue";
+import JigPrintingForm from './JigPrintingForm.vue';
 import ComponentReliefForm from './ComponentReliefForm.vue';
 import StencilPlacementForm from './StencilPlacementForm.vue';
 import { ejectHoleLimits, resolveEjectHoleSize } from '../lib/eject-hole';
@@ -286,8 +287,11 @@ function applyPreset(id: string) {
 
     </section>
 
-    <ComponentReliefForm />
-    <StencilPlacementForm ref="stencilPlacementForm" />
+    <JigPrintingForm />
+    <div class="jig-feature-stack">
+      <ComponentReliefForm />
+      <StencilPlacementForm ref="stencilPlacementForm" />
+    </div>
 
     <!-- 钢网(基本:按板子自动推荐,可改成实际购买的钢网尺寸;长宽独立可矩形) -->
     <section ref="stencilSizeSection" class="parameter-section stencil-size-section" :aria-label="t('config.stencil')">
@@ -595,6 +599,32 @@ function applyPreset(id: string) {
 .config-form {
   padding: 16px;
   container-type: inline-size;
+}
+
+/* Each toggle owns the content revealed below it. The card border is the
+   boundary; a quieter inset surface marks the controls within it. */
+.jig-feature-stack { display: grid; gap: 12px; margin: 4px 0 18px; }
+.jig-feature-stack :deep(.jig-feature-card) {
+  min-width: 0;
+  border: 1px solid var(--surface-line);
+  border-radius: var(--radius-popover);
+  corner-shape: var(--corner-shape);
+  background: var(--surface-raised);
+  transition: border-color var(--motion-fast) var(--ease-out);
+}
+.jig-feature-stack :deep(.jig-feature-card.is-enabled) {
+  border-color: color-mix(in srgb, var(--interaction-border) 40%, var(--surface-line));
+}
+.jig-feature-stack :deep(.jig-feature-header) { padding: 8px 11px 6px; }
+.jig-feature-stack :deep(.jig-feature-entry) { margin-top: 4px; }
+.jig-feature-stack :deep(.jig-feature-option) { padding: 4px 11px; border-top: 1px solid var(--surface-line); }
+.jig-feature-stack :deep(.jig-feature-body) {
+  min-width: 0;
+  padding: 11px;
+  border-top: 1px solid var(--surface-line);
+  border-radius: 0 0 var(--radius-popover) var(--radius-popover);
+  corner-shape: var(--corner-shape);
+  background: color-mix(in srgb, var(--surface-well) 64%, var(--surface-raised));
 }
 
 .parameter-section { min-width: 0; }

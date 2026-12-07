@@ -56,6 +56,52 @@ def close(a, b, tol=0.02):
     return all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+class ReversibleTrayGeometry(unittest.TestCase):
+    def test_bottom_without_relief_or_offset_mirrors_the_outline_and_holes(self):
+        hole = [[-5, 5], [-3, 5], [-3, 7], [-5, 7]]
+        normalized = jg._jig_placed_params(params(pcb_outline_points=L_BOARD,
+                                                  pcb_outline_holes=[hole], jig_print_side="bottom"))
+        self.assertEqual(normalized["pcb_outline_holes"], [[[-5, -5], [-3, -5], [-3, -7], [-5, -7]]])
+        slot, *_ = jg.get_polys(normalized)
+        self.assertTrue(slot.covers(jg.ShapelyPoint(10, 10)))
+        self.assertFalse(slot.covers(jg.ShapelyPoint(10, -10)))
+
+    def test_common_tray_contains_a_slightly_asymmetric_board_both_ways_and_unions_holes(self):
+        outline = [[-20, -15], [20, -15], [20, 11], [16, 15], [-20, 15]]
+        hole = [[-9, 4], [-6, 4], [-6, 7], [-9, 7]]
+        settings = params(pcb_outline_points=outline, pcb_outline_holes=[hole], reversible_jig_tray=True)
+        self.assertTrue(jg.validate_component_relief(settings)["valid"])
+        solid = jg.build_insert(settings)
+        self.assertEqual(len(solid.solids()), 1)
+        self.assertFalse(inside(solid, 19, -14, 7.6))
+        self.assertFalse(inside(solid, 19, 14, 7.6))
+        self.assertFalse(inside(solid, -7, 5, 1))
+        self.assertFalse(inside(solid, -7, -5, 1))
+        self.assertTrue(inside(solid, 0, 0, 6))
+
+    def test_combines_both_relief_plans_and_keeps_the_deeper_floor(self):
+        def pocket(ident, x, y, depth):
+            return dict(id=ident, shape="rect", x=x, y=y, width=6, height=4, depth=depth)
+
+        settings = params(reversible_jig_tray=True, component_relief_enabled=True,
+                          component_relief_regions=[pocket("top", -5, 6, 2)],
+                          component_relief_regions_peer=[pocket("bottom", -2, -6, 4)])
+        self.assertEqual(jg.validate_component_relief(settings), {"valid": True})
+        solid = jg.build_insert(settings)
+        self.assertEqual(len(solid.solids()), 1)
+        self.assertTrue(inside(solid, -7.5, 6, 3.5))  # Shallow pocket retains its floor here.
+        self.assertFalse(inside(solid, -4, 6, 3.5))  # Both plans overlap here; the deeper one wins.
+        self.assertFalse(inside(solid, 0, 6, 3.5))  # Bottom plan is mirrored into the physical tray.
+        self.assertTrue(inside(solid, 0, 6, 2))
+        self.assertTrue(inside(solid, 0, -6, 5.5))
+
+    def test_rejects_a_common_opening_that_would_let_the_board_slide(self):
+        # The combined rectangular pocket would allow drift towards the peer pose.
+        settings = params(reversible_jig_tray=True, pcb_placement_peer={"x": 0.4, "y": 0, "quarter": 0})
+        result = jg.validate_component_relief(settings)
+        self.assertFalse(result["valid"], result)
+        self.assertIn("两套独立", result["error"])
+
 class PlacementGeometry(unittest.TestCase):
     def test_centred_placement_matches_the_legacy_jig(self):
         legacy = polys(params())

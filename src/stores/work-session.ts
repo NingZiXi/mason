@@ -3,6 +3,7 @@ import { defineStore } from 'pinia';
 import { useConfigStore } from './config';
 import { apertureSnapshot } from '../lib/pad-overrides';
 import { normalizePryNotchSides } from '../lib/config-presets';
+import { canonicalJigJob, exportsBothJigSides } from '../lib/jig-printing';
 import { sharedStencilSheetActive } from '../lib/stencil-placement';
 
 export type ExportSnapshot = readonly unknown[];
@@ -15,17 +16,21 @@ export const useWorkSessionStore = defineStore('work-session', () => {
   // Region plans can contain thousands of vertices. Track their content once
   // per edit instead of traversing both faces for every unrelated slider tick.
   const reliefPlans = computed(() => JSON.stringify(config.config.componentReliefRegions));
-  const current = computed<ExportSnapshot>(() => Object.entries(config.config).map(([key, value]) => {
-    if (key === 'pryNotchSides') return normalizePryNotchSides(config.config.pryNotchSides).join(',');
-    if (key === 'panelGrid' || key === 'stencilPlacements') return JSON.stringify(value);
-    if (key === 'componentReliefRegions') return reliefPlans.value;
-    // Both trays are exported together. Selecting which one to view is not an edit.
-    if (key === 'jigPrintSide' && sharedStencilSheetActive(config.config)) return null;
-    // Choosing a mode on the empty welcome screen is not an edit.
-    if (key === 'appMode' && !config.config.gerberFilename && !config.config.pcbOutlinePoints.length
-      && !config.config.stencilPadsTop.length && !config.config.stencilPadsBottom.length) return null;
-    return value;
-  }).concat(decisions.value, config.stencilPlacementHasDrafts));
+  const current = computed<ExportSnapshot>(() => {
+    const job = canonicalJigJob(config.config);
+    return Object.entries(job).map(([key, value]) => {
+      if (key === 'pryNotchSides') return normalizePryNotchSides(job.pryNotchSides).join(',');
+      if (key === 'panelGrid' || key === 'stencilPlacements') return JSON.stringify(value);
+      if (key === 'jigFixtures') return job.jigTrayMode === 'separate' ? JSON.stringify(value) : null;
+      if (key === 'componentReliefRegions') return reliefPlans.value;
+      // Both trays are exported together. Selecting which one to view is not an edit.
+      if (key === 'jigPrintSide' && (sharedStencilSheetActive(config.config) || exportsBothJigSides(config.config))) return null;
+      // Choosing a mode on the empty welcome screen is not an edit.
+      if (key === 'appMode' && !config.config.gerberFilename && !config.config.pcbOutlinePoints.length
+        && !config.config.stencilPadsTop.length && !config.config.stencilPadsBottom.length) return null;
+      return value;
+    }).concat(decisions.value, config.stencilPlacementHasDrafts);
+  });
   const acknowledged = shallowRef<ExportSnapshot | null>(null);
   const exporting = ref(false);
   const hasUnexportedChanges = computed(() => acknowledged.value !== null

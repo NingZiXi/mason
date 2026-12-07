@@ -5,6 +5,7 @@ import { useConfigStore } from '../stores/config';
 import { photoOutlinePath, useStencilPhotoStore } from '../stores/stencil-photo';
 import { photoView } from '../lib/stencil-align/photo-view';
 import type { JigPrintSide } from '../lib/component-relief';
+import { exportsBothJigSides, isSeparateJig } from '../lib/jig-printing';
 import { placementExportStatus } from '../lib/export-readiness';
 import { activeBoardPlacement, boardOutlineForPlacement, isValidPlacement, MAX_PLACEMENT_OFFSET, placeBoardRing, sharedSlotProfile, sharedStencilSheetActive, sheetReferenceRing, stencilPlacementStatus, STENCIL_SIDES, suggestedSharedWindowGap, type BoardPlacement, type QuarterTurn } from '../lib/stencil-placement';
 import InlineHelp from './InlineHelp.vue';
@@ -49,8 +50,9 @@ async function reveal(mayFocus = () => true, lip?: { slider: HTMLElement | null;
   const section = placementSection.value;
   const sidebar = section?.closest<HTMLElement>('.app-sidebar');
   if (!section || !sidebar) return;
-  const problem = placementExportStatus(store, !!photoReference.value && !photoStore.matchesSheet);
-  if (problem === 'incomplete' && shared.value && mayFocus()) {
+  const problem = placementExportStatus(store, !!photoReference.value && !photoStore.matchesSheet, true);
+  if ((problem === 'incomplete' || problem === 'photo-size-changed')
+    && (shared.value || (!isSeparateJig(c.value) && exportsBothJigSides(c.value))) && mayFocus()) {
     const current = c.value.jigPrintSide;
     const pending = (side: JigPrintSide) => !!drafts.value[side] || !isValidPlacement(c.value.stencilPlacements[side]);
     const missing = STENCIL_SIDES.find(pending);
@@ -60,7 +62,7 @@ async function reveal(mayFocus = () => true, lip?: { slider: HTMLElement | null;
       if (!section.isConnected) return;
     }
   }
-  const photo = problem === 'photo-size-changed' ? photoControls.value : null;
+  const photo = problem === 'photo-size-changed' && photoReference.value ? photoControls.value : null;
   let grip: HTMLElement | null = null;
   if (problem === 'not-enough-grip') {
     grip = section.querySelector<HTMLButtonElement>('.gap-notice button');
@@ -70,6 +72,7 @@ async function reveal(mayFocus = () => true, lip?: { slider: HTMLElement | null;
   const manual = c.value.stencilPlacementEnabled ? manualControls.value : null;
   const anchor = photo ?? grip ?? manual ?? section;
   const target = photo?.querySelector<HTMLButtonElement>('.photo-reference') ?? grip
+    ?? photo?.querySelector<HTMLButtonElement>('.photo-open')
     ?? manual?.querySelector<HTMLInputElement>('.placement-offsets input')
     ?? section.querySelector<HTMLButtonElement>('.placement-entry');
   const top = sidebar.scrollTop + anchor.getBoundingClientRect().top - sidebar.getBoundingClientRect().top - 22;
@@ -102,10 +105,13 @@ const drafts = computed(() => store.stencilPlacementDrafts);
 const centered: BoardPlacement = { x: 0, y: 0, quarter: 0 };
 const activeDraft = computed(() => drafts.value[c.value.jigPrintSide]);
 const displayed = computed(() => shared.value ? activeDraft.value ?? placement.value ?? centered : placement.value ?? centered);
-const updateNeeded = computed(() => shared.value && (!!activeDraft.value || !placement.value));
+const updateNeeded = computed(() => (shared.value || exportsBothJigSides(c.value)) && (!!activeDraft.value || !placement.value));
 function toggle() {
   if (c.value.stencilPlacementEnabled && shared.value) {
     for (const side of STENCIL_SIDES) store.setStencilPlacementDraft(side, null);
+    store.setSharedStencilSheet(false);
+    if (!isSeparateJig(c.value)) c.value.stencilPlacementEnabled = false;
+    return;
   }
   c.value.stencilPlacementEnabled = !c.value.stencilPlacementEnabled;
 }
@@ -120,7 +126,7 @@ function applySuggestedGap() {
   if (value !== null) c.value.windowGap = value;
 }
 function chooseSide(side: JigPrintSide) {
-  c.value.jigPrintSide = side;
+  store.setJigPrinting(side);
 }
 function edit(patch: Partial<BoardPlacement>) {
   const value = { ...displayed.value, ...patch };
@@ -131,7 +137,7 @@ function updateOffset(axis: 'x' | 'y', value: number | null | undefined) {
   if (typeof value === 'number' && Number.isFinite(value)) edit({ [axis]: value });
 }
 function confirmSide() {
-  if (!shared.value || !isValidPlacement(displayed.value)) return;
+  if (!updateNeeded.value || !isValidPlacement(displayed.value)) return;
   store.setStencilPlacement(c.value.jigPrintSide, displayed.value);
 }
 
@@ -155,34 +161,36 @@ const plan = computed(() => {
 </script>
 
 <template>
-  <section v-if="c.appMode === 'jig'" ref="placementSection" class="placement-section" :aria-label="t('placement.title')">
-    <InlineHelp :id="`${id}-offset-help`" topic="placementOffset" :label="t('placement.title')">
-      <span class="section-title">{{ t('placement.title') }}</span>
-      <template #trailing>
-        <span class="entry-state" :class="`state-${entryState}`" aria-live="polite">{{ t(entryLabel[entryState]) }}</span>
-      </template>
-    </InlineHelp>
-    <button type="button" class="placement-entry" role="switch" :aria-checked="c.stencilPlacementEnabled"
-      :aria-labelledby="`${id}-entry-title`" :aria-describedby="`${id}-hint`" :aria-controls="`${id}-settings`" @click="toggle">
-      <span class="entry-art" aria-hidden="true">
-        <svg viewBox="0 0 32 32" width="32" height="32">
-          <rect class="entry-sheet" x="4" y="6" width="24" height="20" rx="2.5" />
-          <path class="entry-centre" d="M13 16h6m-3-3v6" />
-          <g class="entry-board">
-            <path d="M10 11h10l2 2v8H10z" />
-            <path d="M13 15h2m-2 3h2m2-3h2m-2 3h2" />
-          </g>
-        </svg>
-      </span>
-      <span class="entry-copy">
-        <span :id="`${id}-entry-title`" class="entry-title">{{ t('placement.enabled') }}</span>
-        <span :id="`${id}-hint`" class="entry-hint">{{ t('placement.entryHint') }}</span>
-      </span>
-      <span class="entry-switch" aria-hidden="true"><span class="entry-thumb">
-        <svg viewBox="0 0 12 12" width="12" height="12"><path d="m3 6 2 2 4-4" /></svg>
-      </span></span>
-    </button>
-    <InlineHelp :id="`${id}-shared-help`" class="shared-mode" topic="placementShared" :label="t('placement.sharedSheet')">
+  <section v-if="c.appMode === 'jig'" ref="placementSection" class="placement-section jig-feature-card" :class="{ 'is-enabled': c.stencilPlacementEnabled }" :aria-label="t('placement.title')">
+    <div class="jig-feature-header">
+      <InlineHelp :id="`${id}-offset-help`" topic="placementOffset" :label="t('placement.title')">
+        <span class="section-title">{{ t('placement.title') }}</span>
+        <template #trailing>
+          <span class="entry-state" :class="`state-${entryState}`" aria-live="polite">{{ t(entryLabel[entryState]) }}</span>
+        </template>
+      </InlineHelp>
+      <button type="button" class="placement-entry jig-feature-entry" role="switch" :aria-checked="c.stencilPlacementEnabled"
+        :aria-labelledby="`${id}-entry-title`" :aria-describedby="`${id}-hint`" :aria-controls="`${id}-settings`" @click="toggle">
+        <span class="entry-art" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="32" height="32">
+            <rect class="entry-sheet" x="4" y="6" width="24" height="20" rx="2.5" />
+            <path class="entry-centre" d="M13 16h6m-3-3v6" />
+            <g class="entry-board">
+              <path d="M10 11h10l2 2v8H10z" />
+              <path d="M13 15h2m-2 3h2m2-3h2m-2 3h2" />
+            </g>
+          </svg>
+        </span>
+        <span class="entry-copy">
+          <span :id="`${id}-entry-title`" class="entry-title">{{ t('placement.enabled') }}</span>
+          <span :id="`${id}-hint`" class="entry-hint">{{ t('placement.entryHint') }}</span>
+        </span>
+        <span class="entry-switch" aria-hidden="true"><span class="entry-thumb">
+          <svg viewBox="0 0 12 12" width="12" height="12"><path d="m3 6 2 2 4-4" /></svg>
+        </span></span>
+      </button>
+    </div>
+    <InlineHelp :id="`${id}-shared-help`" class="shared-mode jig-feature-option" topic="placementShared" :label="t('placement.sharedSheet')">
       <label :id="`${id}-shared-label`" :for="`${id}-shared-switch`" class="field-label shared-label">{{ t('placement.sharedSheet') }}</label>
       <template #trailing>
         <button :id="`${id}-shared-switch`" type="button" class="shared-entry" role="switch" :aria-checked="shared"
@@ -197,7 +205,7 @@ const plan = computed(() => {
       </template>
     </InlineHelp>
     <MotionCollapse :id="`${id}-settings`" :open="c.stencilPlacementEnabled">
-      <div class="placement-settings">
+      <div class="placement-settings jig-feature-body">
         <p v-if="compact" class="placement-note" role="status">{{ t('placement.compactFrame') }}</p>
         <div v-if="sharedPocketWarning" class="gap-notice" role="status">
           <p class="placement-note">{{ t(sharedPocketWarning) }}</p>
@@ -211,8 +219,8 @@ const plan = computed(() => {
           <span class="field-label">{{ t('placement.manualTitle') }}</span>
           <template #control>
             <div ref="manualControls" class="placement-controls">
-              <span :id="`${id}-side`" class="field-label">{{ t('placement.printSide') }}</span>
-              <div class="side-picker" role="group" :aria-labelledby="`${id}-side`">
+              <span v-if="shared" :id="`${id}-side`" class="field-label">{{ t('placement.printSide') }}</span>
+              <div v-if="shared" class="side-picker" role="group" :aria-labelledby="`${id}-side`">
                 <SlidingIndicator />
                 <button v-for="side in (['top', 'bottom'] as const)" :key="side" type="button" class="side-button"
                   :class="{ active: c.jigPrintSide === side }" :aria-pressed="c.jigPrintSide === side" @click="chooseSide(side)">
@@ -255,7 +263,7 @@ const plan = computed(() => {
                   @click="edit({ quarter })">{{ quarter * 90 }}°</button>
               </div>
 
-              <p v-if="updateNeeded" class="placement-note">{{ t('placement.sharedManualHint') }}</p>
+              <p v-if="updateNeeded" class="placement-note">{{ t(shared ? 'placement.sharedManualHint' : 'jigPrinting.offsetPending') }}</p>
               <p v-else-if="!shared && !placement && !photoReference" class="placement-note">{{ t('placement.pendingNote') }}</p>
               <div v-if="updateNeeded" class="confirm-controls">
                 <button type="button" class="photo-button confirm-face" @click="confirmSide">
@@ -310,12 +318,11 @@ const plan = computed(() => {
 </template>
 
 <style scoped>
-.placement-section { min-width: 0; padding: 18px 0; border-top: 1px solid var(--surface-line); }
 .section-title { color: var(--text-default); font-size: var(--body-md-font-size); font-weight: 600; }
 .entry-state { color: var(--text-tertiary); font-size: 10px; line-height: 1.6; transition: color var(--motion-fast) var(--ease-out); }
 .entry-state.state-ready { color: var(--interaction-ink); }
 .entry-state.state-pending { color: var(--text-secondary); }
-.placement-entry { --button-press-scale: .99; display: flex; align-items: center; gap: 11px; width: 100%; min-height: 76px; margin-top: 9px; padding: 13px 12px; border: 1px solid color-mix(in srgb, var(--interaction-border) 28%, var(--surface-line)); border-radius: var(--radius-popover); corner-shape: var(--corner-shape); background: color-mix(in srgb, var(--interaction-border) 4%, var(--surface-raised)); color: var(--text-default); font: inherit; text-align: start; cursor: pointer; transition: var(--control-transition); }
+.placement-entry { --button-press-scale: .99; display: flex; align-items: center; gap: 11px; width: 100%; min-height: 56px; padding: 5px 3px; border: 0; border-radius: var(--radius-control); corner-shape: var(--corner-shape); background: transparent; color: var(--text-default); font: inherit; text-align: start; cursor: pointer; transition: var(--control-transition); }
 .placement-entry:focus-visible, .shared-entry:focus-visible, .side-button:focus-visible, .photo-button:focus-visible { outline: 2px solid var(--interaction-border); outline-offset: -1px; }
 .entry-art { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 44px; border-radius: var(--radius-control); background: color-mix(in srgb, var(--interaction-border) 9%, var(--surface-raised)); color: var(--interaction-ink); }
 .entry-art svg { fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
@@ -328,17 +335,19 @@ const plan = computed(() => {
 .entry-switch { display: flex; align-items: center; flex: 0 0 38px; width: 38px; height: 24px; padding: 3px; box-sizing: border-box; border: 1px solid color-mix(in srgb, var(--text-tertiary) 35%, var(--surface-line)); border-radius: var(--radius-full); background: var(--surface-well); transition: background-color var(--motion-panel) var(--ease-out), border-color var(--motion-fast) var(--ease-out); }
 .entry-thumb { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--text-tertiary); color: var(--surface-raised); transition: transform var(--motion-selection) var(--ease-selection), background-color var(--motion-fast) var(--ease-out); }
 .entry-thumb svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity var(--motion-fast) var(--ease-out); }
-.placement-entry[aria-checked='true'] { border-color: color-mix(in srgb, var(--interaction-border) 58%, var(--surface-line)); background: color-mix(in srgb, var(--interaction-border) 8%, var(--surface-raised)); }
+@media (hover: hover) and (pointer: fine) {
+  .placement-entry:hover { background: var(--surface-well); }
+}
 .placement-entry[aria-checked='true'] .entry-board { transform: translate(4px, 2px); }
 [role='switch'][aria-checked='true'] .entry-switch { border-color: var(--interaction-border); background: var(--interaction-border); }
 [role='switch'][aria-checked='true'] .entry-thumb { transform: translateX(14px); background: var(--surface-raised); color: var(--interaction-ink); }
 [role='switch'][aria-checked='true'] .entry-thumb svg { opacity: 1; }
-.shared-mode { margin-top: 9px; }
 .shared-entry { display: grid; place-items: center; min-width: 44px; min-height: 34px; padding: 0; border: 0; border-radius: var(--radius-control); background: transparent; cursor: pointer; }
 .shared-label { display: block; cursor: pointer; }
 .shared-hint { margin: 1px 0 0; color: var(--text-secondary); font-size: 11px; line-height: 1.5; }
-.placement-settings { display: flex; flex-direction: column; gap: 12px; padding-top: 14px; }
+.placement-settings { display: flex; flex-direction: column; gap: 12px; }
 .placement-subgroup { padding-top: 10px; border-top: 1px solid var(--surface-line); }
+.placement-subgroup:first-child { padding-top: 0; border-top: 0; }
 .placement-controls { display: grid; gap: 7px; min-width: 0; margin-top: 6px; }
 .field-label { color: var(--text-default); font-size: var(--body-sm-font-size); font-weight: 600; }
 .placement-controls > .field-label, .placement-offsets .field-label { margin: 0; font-size: 11px; color: var(--text-secondary); line-height: 1.5; }

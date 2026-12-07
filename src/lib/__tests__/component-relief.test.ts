@@ -158,7 +158,7 @@ describe('second-face component relief', () => {
     expect(session.hasUnexportedChanges).toBe(false);
   });
 
-  it('disabling relief restores ordinary geometry without losing either face plan', () => {
+  it('disabling relief keeps the chosen printing side and retains both stored relief plans', () => {
     const store = enabledBoard();
     store.config.componentReliefDepth = 12;
     store.config.jigPrintSide = 'bottom';
@@ -168,7 +168,7 @@ describe('second-face component relief', () => {
     expect(params.insert_height).toBe(8);
     expect(params.component_relief_enabled).toBe(false);
     expect(params.component_relief_regions).toEqual([]);
-    expect(params.jig_print_side).toBe('top');
+    expect(params.jig_print_side).toBe('bottom');
     expect(store.config.componentReliefRegions.bottom).toEqual([circle()]);
   });
 

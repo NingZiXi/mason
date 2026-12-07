@@ -78,6 +78,19 @@ describe('confirmed stencil photo', () => {
     expect(photo.reference).toBeNull();
   });
 
+  it('retains a separate photo for each physical sheet', () => {
+    const config = useConfigStore(), photo = useStencilPhotoStore();
+    const top = sample();
+    photo.saveReference(top);
+    config.setJigPrinting('bottom', 'separate');
+    expect(photo.reference).toBeNull();
+    const bottom = { ...sample(), blob: new Blob(['bottom']), sides: ['bottom'] as JigPrintSide[] };
+    photo.saveReference(bottom);
+    expect(photo.reference?.blob).toBe(bottom.blob);
+    config.setJigPrinting('top');
+    expect(photo.reference?.blob).toBe(top.blob);
+  });
+
   it('can explicitly discard the saved reference', () => {
     const photo = useStencilPhotoStore(), input = sample();
     photo.saveReference(input);
