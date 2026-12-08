@@ -725,6 +725,7 @@ export default {
     "metricsTitle": "재료 예상량",
     "metricsClose": "닫기",
     "metricsLoading": "계산 중…",
+    "metricsPlacementPending": "PCB 위치 확인 대기",
     "total": "합계",
     "metricsDensity": "PLA 밀도 1.24 g/cm³ 기준 예상치입니다. 부피는 형상에서 계산합니다"
   },

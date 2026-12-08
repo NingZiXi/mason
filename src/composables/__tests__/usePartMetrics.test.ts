@@ -27,6 +27,20 @@ function setup() {
 }
 
 describe("print metrics request lifecycle", () => {
+  it("counts each exported copy while measuring identical geometry only once", async () => {
+    const parts = ["top-base", "bottom-base", "shared-tray"];
+    const fetch = vi.fn(async (part: string) => metric(part === "shared-tray" ? 80 : 100));
+    const state = usePartMetrics(
+      () => ({ hash: "dual", params: {}, parts }),
+      () => true,
+      fetch,
+      part => part === "shared-tray" ? "tray-geometry" : "base-geometry",
+    );
+    await state.load();
+    expect(fetch.mock.calls.map(([part]) => part)).toEqual(["top-base", "shared-tray"]);
+    expect(parts.map(part => state.metrics.value[part].volume_mm3)).toEqual([100, 100, 80]);
+  });
+
   it("reuses unaffected part measurements across parameter revisions", async () => {
     let nut = 0.2;
     const fetch = vi.fn(async () => metric(100));

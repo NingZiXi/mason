@@ -725,6 +725,7 @@ export default {
     "metricsTitle": "材料の見積もり",
     "metricsClose": "閉じる",
     "metricsLoading": "計算中…",
+    "metricsPlacementPending": "基板位置の確認待ち",
     "total": "合計",
     "metricsDensity": "PLA 密度 1.24 g/cm³ で推定。体積は形状から計算"
   },

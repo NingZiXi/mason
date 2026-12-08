@@ -126,4 +126,54 @@ describe('independent top and bottom fixture settings', () => {
     expect(store.config.stencilPlacements.top).toEqual(front);
   });
 
+  it('restores the settings and poses last used by each dual jig layout', async () => {
+    const { store } = setup();
+    const independent = { x: 3, y: 2, quarter: 0 as const };
+    const reversible = { x: 6, y: 4, quarter: 0 as const };
+    store.setJigPrinting('top', 'separate');
+    store.config.stencilSizeX = 130;
+    store.config.stencilPlacementEnabled = true;
+    store.setStencilPlacement('top', independent);
+    await nextTick();
+    store.setJigPrinting('bottom');
+    store.config.stencilSizeX = 160;
+    await nextTick();
+
+    store.setJigPrinting('top', 'reversible');
+    store.config.stencilSizeX = 145;
+    store.config.screwSpec = 'M4';
+    store.setStencilPlacement('top', reversible);
+    await nextTick();
+
+    store.setJigPrinting('top', 'separate');
+    expect(store.config.stencilSizeX).toBe(130);
+    expect(store.configForJigSide('bottom').stencilSizeX).toBe(160);
+    expect(store.config.stencilPlacements.top).toEqual(independent);
+    await nextTick();
+
+    store.setJigPrinting('bottom', 'reversible');
+    expect(store.config.stencilSizeX).toBe(145);
+    expect(store.config.screwSpec).toBe('M4');
+    expect(store.config.stencilPlacements.top).toEqual(reversible);
+  });
+
+  it('keeps same-size placements separate across layouts, even when one is unconfirmed', () => {
+    const { store } = setup();
+    const independent = { x: 3, y: 2, quarter: 0 as const };
+    store.setJigPrinting('top', 'separate');
+    store.config.stencilPlacementEnabled = true;
+    store.setStencilPlacement('top', independent);
+    store.setJigPrinting('top', 'reversible');
+    store.setStencilPlacement('top', null);
+    store.setJigPrinting('top', 'separate');
+    expect(store.config.stencilPlacements.top).toEqual(independent);
+    store.setJigPrinting('top', 'reversible');
+    expect(store.config.stencilPlacements.top).toBeNull();
+
+    store.setJigPrinting('bottom', 'single');
+    store.setStencilPlacement('bottom', { x: 7, y: 4, quarter: 0 });
+    store.setJigPrinting('bottom', 'separate');
+    expect(store.config.stencilPlacements).toEqual({ top: independent, bottom: null });
+  });
+
 });

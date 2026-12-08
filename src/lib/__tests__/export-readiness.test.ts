@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DEFAULT, type AppConfig } from '../../stores/config';
-import { exportReadiness, firstInvalidJigTray, jigReliefReady } from '../export-readiness';
+import { DEFAULT, useConfigStore, type AppConfig } from '../../stores/config';
+import { createPinia } from 'pinia';
+import { exportReadiness, firstInvalidJigTray, missingJigRelief } from '../export-readiness';
 
 function verifiedSource(changes: Partial<AppConfig> = {}) {
   return {
@@ -84,14 +85,28 @@ describe('jig tray preflight before opening an export transaction', () => {
 });
 
 describe('component relief requirements for export', () => {
+  it('requires a relief region for each independent fixture that enables relief', () => {
+    const store = useConfigStore(createPinia());
+    store.setJigPrinting('bottom', 'separate');
+    store.config.componentReliefEnabled = true;
+    store.setJigPrinting('top');
+    store.setComponentReliefRegions([{ id: 'opamp', shape: 'rect', x: 0, y: 0, width: 4, height: 2 }]);
+
+    expect(missingJigRelief(store.config)).toBe('bottom');
+    store.setJigPrinting('bottom');
+    expect(missingJigRelief(store.config)).toBe('bottom');
+    store.setComponentReliefRegions([{ id: 'usb', shape: 'rect', x: 0, y: 0, width: 5, height: 3 }]);
+    expect(missingJigRelief(store.config)).toBeNull();
+  });
+
   it('requires a relief plan when requested, while allowing an unpopulated underside in either shared tray slot', () => {
     const source = verifiedSource({ componentReliefEnabled: true, componentReliefRegions: { top: [], bottom: [] } });
-    expect(jigReliefReady(source.config)).toBe(false);
+    expect(missingJigRelief(source.config)).toBe('shared');
     source.config.componentReliefRegions.bottom.push({ id: 'opamp', shape: 'rect', x: 0, y: 0, width: 4, height: 2 });
-    expect(jigReliefReady(source.config)).toBe(true);
+    expect(missingJigRelief(source.config)).toBeNull();
     source.config.stencilSharedSheet = false;
-    expect(jigReliefReady(source.config)).toBe(false);
+    expect(missingJigRelief(source.config)).toBe('top');
     source.config.jigPrintSide = 'bottom';
-    expect(jigReliefReady(source.config)).toBe(true);
+    expect(missingJigRelief(source.config)).toBeNull();
   });
 });

@@ -651,6 +651,7 @@ export default {
     metricsTitle: "用料估算",
     metricsClose: "关闭",
     metricsLoading: "计算中…",
+    metricsPlacementPending: "待确认定位",
     total: "合计",
     metricsDensity: "按 PLA 密度 1.24 g/cm³ 估算,体积由几何精确计算"
   },

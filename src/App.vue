@@ -466,7 +466,7 @@ async function revealStencilSizeForReview(moveFocus = false) {
   await configFormRef.value?.revealStencilSize(true, mayFocus);
 }
 
-async function revealStencilPlacementForReview() {
+async function revealJigSetupForReview(target: 'placement' | 'relief') {
   const origin = document.activeElement;
   const sequence = ++importGuideSequence;
   if (appMode.value !== 'jig') return;
@@ -477,7 +477,14 @@ async function revealStencilPlacementForReview() {
   saveSettings();
   await waitForSidebarLayout();
   if (sequence !== importGuideSequence || appMode.value !== 'jig' || sidebarHidden.value || collapsed.value.config) return;
-  configFormRef.value?.revealStencilPlacement(() => document.activeElement === origin || document.activeElement === document.body);
+  const mayFocus = () => document.activeElement === origin || document.activeElement === document.body;
+  if (target === 'placement') {
+    configFormRef.value?.revealStencilPlacement(mayFocus);
+  } else {
+    const entry = parametersSidebar.value?.querySelector<HTMLButtonElement>('[data-relief-editor-entry]');
+    entry?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (mayFocus()) entry?.focus({ preventScroll: true });
+  }
 }
 
 async function revealBoardOutlineForReview() {
@@ -752,7 +759,7 @@ onBeforeUnmount(() => {
         <ModelPreview :choosing-panel="gerberImport?.choosingPanel" :import-error="gerberImport?.error"
           @pick-gerber="gerberImport?.pickFile()" @drop-gerber="gerberImport?.processFile($event)"
           :class="{ 'is-layout-animating': sidebarAnimating }" @review-stencil-size="revealStencilSizeForReview(true)" @review-board-outline="revealBoardOutlineForReview"
-          @review-stencil-placement="revealStencilPlacementForReview" />
+          @review-stencil-placement="revealJigSetupForReview('placement')" @review-component-relief="revealJigSetupForReview('relief')" />
       </section>
     </main>
     <OnboardingTour v-if="tourOpen" :mode="appMode" @close="finishTour" />
@@ -804,7 +811,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
+  width: var(--sidebar-toggle-width);
   height: 44px;
   padding: 0;
   border: 1px solid var(--border-neutral-l1);
@@ -929,6 +936,7 @@ onBeforeUnmount(() => {
 /* ===== Main Layout ===== */
 .app-main {
   /* Animate composited layers; the 3D canvas keeps its full-workspace size. */
+  --sidebar-toggle-width: 24px;
   --sidebar-duration: 420ms;
   --sidebar-ease: cubic-bezier(.25, .1, .2, 1);
   position: relative;

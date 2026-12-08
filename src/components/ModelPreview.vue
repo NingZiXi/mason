@@ -8,7 +8,7 @@ import { useConfigStore } from "../stores/config";
 import { useStencilPhotoStore } from '../stores/stencil-photo';
 import { useUiStore } from "../stores/ui";
 import { observePreviewResize } from "../lib/preview-resize";
-import { previewPartParams } from '../lib/model-params';
+import { previewPartParams, scadPartHash } from '../lib/model-params';
 import { createPreviewParameterCache, watchPreviewGeometryChanges } from '../lib/preview-params';
 import { useWorkSessionStore } from "../stores/work-session";
 import { GenerationTasks, isGenerationCancelled } from "../lib/generation-tasks";
@@ -27,7 +27,7 @@ import { reviewOutlineForExport } from "../lib/outline-export-review";
 import { defaultExportName, validExportName } from "../lib/export-name";
 import { exportsBothJigSides, isReversibleJig, isSeparateJig } from '../lib/jig-printing';
 import { modelExportPlan, captureModelExportParts, exportModels, ModelExportError, type ModelPartName, type ModelExportPart, type ModelExportProgress } from "../lib/model-export";
-import { exportReadiness, firstInvalidJigTray, jigReliefReady, placementExportStatus } from "../lib/export-readiness";
+import { exportReadiness, firstInvalidJigTray, fixturePlacementStatus, missingJigRelief, placementExportStatus } from "../lib/export-readiness";
 import { createPreviewCameraMotion, createPreviewFramingMotion, matchesPreviewView, type PreviewView } from "../lib/preview-camera-motion";
 import JigFixtureSidePicker from './JigFixtureSidePicker.vue';
 import SlidingIndicator from "./SlidingIndicator.vue";
@@ -50,7 +50,7 @@ const store = useConfigStore();
 const photoStore = useStencilPhotoStore();
 const workSession = useWorkSessionStore();
 const props = defineProps<{ choosingPanel?: boolean; importError?: string | null }>();
-const emit = defineEmits<{ reviewStencilSize: []; reviewBoardOutline: []; reviewStencilPlacement: []; pickGerber: []; dropGerber: [file: File] }>();
+const emit = defineEmits<{ reviewStencilSize: []; reviewBoardOutline: []; reviewStencilPlacement: []; reviewComponentRelief: []; pickGerber: []; dropGerber: [file: File] }>();
 const ui = useUiStore();
 const modelPalette = computed(() => getModelPalette(ui.skin));
 const colorHex = (color: number) => `#${color.toString(16).padStart(6, "0")}`;
@@ -1964,10 +1964,6 @@ watch(() => store.config.jigPrintSide, side => {
   if (setSharedJigPrintingSide(assembly, side)) invalidate();
 });
 
-// Advance only when effective geometry changes. Unused defaults and remembered
-// settings must not cancel generation or replace a mesh with the same geometry.
-const geometryRevision = ref(0);
-
 // 参数稳定 1.2s 后后台预热其它部件,之后切 tab 直接命中缓存
 let preloadTimer: number | null = null;
 function schedulePreload(delay = 1200) {
@@ -1981,14 +1977,13 @@ function schedulePreload(delay = 1200) {
 }
 
 watchPreviewGeometryChanges(() => store.config, () => {
-  ++geometryRevision.value;
   resetRefresh();
   resetExport();
   ++renderSeq; // Invalidate immediately, including during the render debounce.
   // A stale preload must not keep the Python worker busy while the user is
   // waiting for the newly selected parameters to appear in the preview.
   cancelPreviewTasks(["preload"], true);
-  cancelPreviewTasks(["preview", "metrics"]);
+  cancelPreviewTasks(["preview"]);
   scheduleRender();
   schedulePreload();
 });
@@ -2149,13 +2144,37 @@ watch(showModelTools, visible => {
   if (measureMode.value) setMeasureMode(false);
   showMetrics.value = false;
 });
+const metricsPlan = computed(() => currentExportPlan('stl'));
+const metricsPlacement = computed(() => separateJigs.value ? {
+  top: fixturePlacementStatus(store.configForJigSide('top')),
+  bottom: fixturePlacementStatus(store.configForJigSide('bottom')),
+} : null);
+const metricsSnapshot = computed(() => {
+  if (!showMetrics.value || !store.pythonDetected || !hasData.value) return null;
+  const placement = metricsPlacement.value;
+  if (!placement && placementPending.value) return null;
+  const plan = placement ? metricsPlan.value.filter(({ jigSide }) =>
+    (jigSide === 'top' || jigSide === 'bottom') && placement[jigSide] === 'ready') : metricsPlan.value;
+  if (!plan.length) return null;
+  const parts = captureModelExportParts(store.config, plan);
+  const entries = parts.map(part => {
+    const key = `${part.rust}:${scadPartHash(part.params, part.name)}`;
+    return [part.filename, { key, part: part.rust, params: part.params }] as const;
+  });
+  return {
+    hash: JSON.stringify(entries.map(([filename, entry]) => [filename, entry.key])),
+    params: Object.fromEntries(entries),
+    parts: parts.map(part => part.filename),
+  };
+});
 const printMetrics = usePartMetrics(
-  () => store.pythonDetected && hasData.value && !placementPending.value
-    ? { hash: paramsHash(), params: buildScadParams(), parts: [...allParts.value] }
-    : null,
-  hash => store.pythonDetected && hasData.value && paramsHash() === hash,
-  (part, params, signal) => generationTasks.run<PartMetrics>("part_metrics", { params: previewPartParams(params, part), part: PART_TO_RUST[part as PartName] }, "metrics", signal),
-  (part, params) => partHash(part, params),
+  () => metricsSnapshot.value,
+  hash => !inspectionOpen.value && metricsSnapshot.value?.hash === hash,
+  (filename, parts, signal) => {
+    const { part, params } = parts[filename];
+    return generationTasks.run<PartMetrics>("part_metrics", { params, part }, "metrics", signal);
+  },
+  (filename, parts) => parts[filename].key,
 );
 const { metrics, loading: metricsLoading, load: loadMetrics } = printMetrics;
 let metricsTimer: number | null = null;
@@ -2170,15 +2189,13 @@ function scheduleMetrics() {
   }, 300);
 }
 
-watch([geometryRevision, () => store.pythonDetected], () => {
-  printMetrics.invalidate();
-  scheduleMetrics();
-});
-watch(showMetrics, visible => {
+watch(() => metricsSnapshot.value?.hash, (hash, previousHash) => {
   if (metricsTimer !== null) window.clearTimeout(metricsTimer);
   metricsTimer = null;
-  if (visible) void loadMetrics();
-  else printMetrics.invalidate();
+  printMetrics.invalidate();
+  if (!hash || inspectionOpen.value) return;
+  if (previousHash) scheduleMetrics();
+  else void loadMetrics();
 });
 
 // Give 2D checks the worker without launching hidden CAD builds on each edit.
@@ -2224,18 +2241,30 @@ function closeMetrics() {
   metricsButton.value?.focus({ preventScroll: true });
 }
 
-const metricsRows = computed(() =>
-  allParts.value.map((pn) => ({
-    name: pn,
-    label: partTabs.value.find((t) => t.name === pn)?.label ?? pn,
-    color: partTabs.value.find((t) => t.name === pn)?.color ?? colorHex(modelPalette.value.parts.insert),
-    m: metrics.value[pn],
-  }))
-);
+const metricsRows = computed(() => metricsPlan.value.map(({ filename, name, jigSide }) => ({
+  filename,
+  jigSide,
+  label: exportPartLabel(name),
+  color: colorHex(modelPalette.value.parts[name]),
+  metric: metrics.value[filename],
+})));
+const metricsGroups = computed(() => {
+  const rows = metricsRows.value;
+  if (!bothJigSides.value) return [{ key: 'single', title: '', placement: undefined, rows }];
+  const placement = metricsPlacement.value;
+  return (['top', 'bottom', 'shared'] as const).flatMap(side => {
+    const groupRows = rows.filter(row => row.jigSide === side);
+    return groupRows.length ? [{
+      key: side, title: side === 'shared' ? '' : t(`jigPrinting.${side}`),
+      placement: side === 'shared' ? undefined : placement?.[side],
+      rows: groupRows,
+    }] : [];
+  });
+});
 
 const totalMass = computed(() =>
-  metricsRows.value.length > 0 && metricsRows.value.every(r => r.m)
-    ? metricsRows.value.reduce((s, r) => s + massGrams(r.m!.volume_mm3), 0)
+  metricsRows.value.length > 0 && metricsRows.value.every(row => row.metric)
+    ? metricsRows.value.reduce((total, row) => total + massGrams(row.metric.volume_mm3), 0)
     : null
 );
 
@@ -2464,8 +2493,15 @@ const exportButtonLabel = computed(() => {
 async function exportAll(fmt: "stl" | "step") {
   if (disposed || exportDisabled.value) return;
   if (!checkPlacementForExport()) return;
-  if (!jigReliefReady(store.config)) {
-    ElMessage.warning(t('relief.regionsRequired'));
+  const reliefSide = missingJigRelief(store.config);
+  if (reliefSide) {
+    if (separateJigs.value && reliefSide !== 'shared') {
+      store.setJigPrinting(reliefSide);
+      ElMessage.warning(`${t(`jigPrinting.${reliefSide}`)} · ${t('relief.regionsRequired')}`);
+    } else {
+      ElMessage.warning(t('relief.regionsRequired'));
+    }
+    emit('reviewComponentRelief');
     return;
   }
 
@@ -2904,7 +2940,8 @@ watch(partTabs, (tabs) => {
       </div>
       </Transition>
       <!-- 打印信息卡:体积/用料估算(懒加载,按当前参数缓存) -->
-      <Transition name="preview-panel"><div v-if="showModelTools && showMetrics" class="metrics-card" :aria-busy="metricsLoading"
+      <Transition name="preview-panel"><div v-if="showModelTools && showMetrics" class="metrics-card"
+        :class="{ 'is-dual': bothJigSides }" :aria-busy="metricsLoading"
         @keydown.esc.stop.prevent="closeMetrics">
         <div class="metrics-head">
           <span>{{ t('preview.metricsTitle') }}</span>
@@ -2920,17 +2957,23 @@ watch(partTabs, (tabs) => {
           </button>
         </div>
         <div class="metrics-body">
-          <ul class="metrics-list">
-            <li v-for="row in metricsRows" :key="row.name" class="metrics-row">
-              <span class="metrics-dot" :style="{ background: row.color }" />
-              <span class="metrics-label" :title="row.label">{{ row.label }}</span>
-              <span class="metrics-val">
-                <span v-if="metricsLoading" class="metrics-placeholder" aria-hidden="true" />
-                <template v-else-if="row.m">{{ (row.m.volume_mm3 / 1000).toFixed(2) }} <span class="metric-unit">cm³</span><span class="metric-separator"> · </span>{{ massGrams(row.m.volume_mm3).toFixed(1) }} <span class="metric-unit">g</span></template>
-                <template v-else>—</template>
-              </span>
-            </li>
-          </ul>
+          <div v-for="group in metricsGroups" :key="group.key" class="metrics-group">
+            <h3 v-if="group.title" class="metrics-group-title">{{ group.title }}</h3>
+            <p v-if="group.placement && group.placement !== 'ready'" class="metrics-placement-note" role="status">
+              {{ t(group.placement === 'incomplete' ? 'preview.metricsPlacementPending' : placementWarnings[group.placement]) }}
+            </p>
+            <ul v-else class="metrics-list">
+              <li v-for="row in group.rows" :key="row.filename" class="metrics-row">
+                <span class="metrics-dot" :style="{ background: row.color }" />
+                <span class="metrics-label" :title="row.label">{{ row.label }}</span>
+                <span class="metrics-val">
+                  <span v-if="metricsLoading" class="metrics-placeholder" aria-hidden="true" />
+                  <template v-else-if="row.metric">{{ (row.metric.volume_mm3 / 1000).toFixed(2) }} <span class="metric-unit">cm³</span><span class="metric-separator"> · </span>{{ massGrams(row.metric.volume_mm3).toFixed(1) }} <span class="metric-unit">g</span></template>
+                  <template v-else>—</template>
+                </span>
+              </li>
+            </ul>
+          </div>
           <div class="metrics-foot">
             <span>{{ t('preview.total') }}</span>
             <span class="metrics-total">
@@ -2994,6 +3037,7 @@ watch(partTabs, (tabs) => {
 
 .fixture-preview-bar {
   margin-left: var(--preview-inset, 0px); display: flex; align-items: center; padding: 5px 16px;
+  padding-left: calc(var(--sidebar-toggle-width, 24px) + 8px);
   background: var(--surface-raised); border-bottom: 1px solid var(--surface-line);
 }
 
@@ -3920,6 +3964,31 @@ canvas:focus-visible { outline: 2px solid var(--interaction-ink); outline-offset
   color: var(--text-default);
   padding: 8px 12px 6px;
   border-bottom: 1px solid var(--surface-line);
+}
+
+.metrics-card.is-dual { width: 264px; }
+
+.metrics-card.is-dual .metrics-body { padding-top: 8px; }
+
+.metrics-group + .metrics-group {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--surface-line);
+}
+
+.metrics-group-title {
+  margin: 0 0 4px;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  font-weight: var(--font-weight-strong);
+  color: var(--text-default);
+}
+
+.metrics-placement-note {
+  margin: 0;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  color: var(--text-secondary);
 }
 
 .metrics-body {

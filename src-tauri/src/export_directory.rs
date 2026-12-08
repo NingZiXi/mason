@@ -70,7 +70,12 @@ pub fn display_path(path: &Path) -> String {
 fn valid_filename(filename: &str) -> bool {
     let Some((stem, extension)) = filename.rsplit_once('.') else { return false; };
     matches!(extension, "stl" | "step")
-        && matches!(stem, "jig_base" | "jig_pcb_insert" | "jig_top_cover" | "stencil_top" | "stencil_bottom")
+        && matches!(stem,
+            "jig_base" | "jig_pcb_insert" | "jig_top_cover" |
+            "jig_top_base" | "jig_top_pcb_insert" | "jig_top_top_cover" |
+            "jig_bottom_base" | "jig_bottom_pcb_insert" | "jig_bottom_top_cover" |
+            "jig_shared_pcb_insert" | "stencil_top" | "stencil_bottom"
+        )
 }
 
 /// Check both the lexical target and its resolved location before every file
@@ -87,7 +92,8 @@ fn owned_directory(parent: &Path, directory: &Path) -> io::Result<()> {
 
 impl ExportTransactions {
     pub fn begin(&mut self, parent: &Path, name: &str, filenames: Vec<String>) -> io::Result<ExportTransaction> {
-        if !valid_name(name) || filenames.is_empty() || filenames.len() > 5
+        // At most three parts per side when exporting two independent jigs.
+        if !valid_name(name) || filenames.is_empty() || filenames.len() > 6
             || filenames.iter().any(|filename| !valid_filename(filename))
             || filenames.iter().collect::<HashSet<_>>().len() != filenames.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid export name or part filenames"));
@@ -280,6 +286,37 @@ mod tests {
         fs::remove_file(root.0.join("board (2)")).unwrap();
         fs::remove_dir(root.0.join("board")).unwrap();
         fs::remove_dir(final_dir).unwrap();
+    }
+
+    #[test]
+    fn transaction_publishes_both_dual_jig_tray_plans() {
+        let root = Sandbox::new();
+        let mut manager = ExportTransactions::default();
+        let plans: [&[&str]; 2] = [
+            &["jig_top_base", "jig_top_top_cover", "jig_bottom_base", "jig_bottom_top_cover", "jig_shared_pcb_insert"],
+            &["jig_top_base", "jig_top_pcb_insert", "jig_top_top_cover",
+              "jig_bottom_base", "jig_bottom_pcb_insert", "jig_bottom_top_cover"],
+        ];
+        for stems in plans {
+            for extension in ["stl", "step"] {
+                let filenames: Vec<_> = stems.iter().map(|stem| format!("{stem}.{extension}")).collect();
+                let transaction = manager.begin(&root.0, "控制板", filenames.clone())
+                    .unwrap_or_else(|error| panic!("{}-part {extension} export: {error}", stems.len()));
+                let staging = PathBuf::from(&transaction.directory);
+                for filename in &filenames {
+                    fs::write(staging.join(filename), b"completed model").unwrap();
+                }
+                let destination = manager.commit(&transaction.token).unwrap();
+                assert!(!staging.exists());
+                assert_eq!(fs::read_dir(&destination).unwrap().count(), stems.len());
+                for filename in filenames {
+                    let path = destination.join(filename);
+                    assert_eq!(fs::read(&path).unwrap(), b"completed model");
+                    fs::remove_file(path).unwrap();
+                }
+                fs::remove_dir(destination).unwrap();
+            }
+        }
     }
 
     #[test]

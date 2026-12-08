@@ -15,7 +15,7 @@ import { readPresetSettings } from "../lib/config-presets";
 import { useParameterHistory } from "../composables/useParameterHistory";
 import { setPadOverrides, setPadScales, type ApertureOverride, type PadSide } from "../lib/pad-overrides";
 import { emptyReliefPlans, effectiveInsertHeight, materializeReliefDepths, type ComponentReliefPlans, type ComponentReliefRegion, type JigPrintSide } from '../lib/component-relief';
-import { canonicalJigJob, isSeparateJig, jigConfigForSide, pickJigFixture, preferredJigSide, type JigFixturePair, type JigFixtureSettings, type JigTrayMode } from '../lib/jig-printing';
+import { canonicalJigJob, isReversibleJig, isSeparateJig, jigConfigForSide, pickJigFixture, preferredJigSide, type JigFixturePair, type JigFixtureSettings, type JigTrayMode } from '../lib/jig-printing';
 import { positioningPostLayout } from '../lib/positioning-post-layout';
 import { activeBoardPlacement, emptyPlacementPlans, isValidPlacement, placedSlotHalfXY, sameStencilPlacement, sharedSlotProfile, sharedStencilSheetActive, stencilPlacementStatus, STENCIL_SIDES, type BoardPlacement, type StencilPlacementPlans } from '../lib/stencil-placement';
 
@@ -35,6 +35,7 @@ export interface AppConfig {
   jigPrintSide: JigPrintSide;
   jigTrayMode: JigTrayMode;
   jigFixtures: JigFixturePair | null;
+  jigReversibleSettings: JigFixtureSettings | null;
   /** Default for newly drawn or automatically generated pockets (mm). */
   componentReliefDepth: number;
   componentReliefRegions: ComponentReliefPlans;
@@ -174,6 +175,7 @@ export const DEFAULT: AppConfig = {
   jigPrintSide: 'top',
   jigTrayMode: 'single',
   jigFixtures: null,
+  jigReversibleSettings: null,
   componentReliefDepth: 3,
   componentReliefRegions: emptyReliefPlans(),
   stencilPlacementEnabled: false,
@@ -440,17 +442,18 @@ export const useConfigStore = defineStore("config", () => {
   function configForJigSide(side: JigPrintSide) { return jigConfigForSide(config.value, side); }
   const stencilPlacementDrafts = ref<StencilPlacementPlans>(emptyPlacementPlans());
   const stencilPlacementSourceRevision = ref(0);
-  type PlacementContext = readonly [width: number, height: number, shared: boolean, fixture?: JigPrintSide];
+  type PlacementContext = readonly [width: number, height: number, shared: boolean, fixture?: JigPrintSide, reversible?: boolean];
   type PlacementState = { confirmed: StencilPlacementPlans; drafts: StencilPlacementPlans };
   // Only inactive contexts are retained, for this board/scope and app session.
   const retainedPlacementStates = new Map<string, PlacementState>();
   const placementContext = (): PlacementContext => {
     const c = config.value;
-    return [c.stencilSizeX, c.stencilSizeY, c.stencilSharedSheet, isSeparateJig(c) ? c.jigPrintSide : undefined];
+    return [c.stencilSizeX, c.stencilSizeY, c.stencilSharedSheet,
+      isSeparateJig(c) ? c.jigPrintSide : undefined, isReversibleJig(c)];
   };
-  function placementContextKey([width, height, shared, fixture]: PlacementContext) {
+  function placementContextKey([width, height, shared, fixture, reversible]: PlacementContext) {
     return Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
-      ? `${fixture ?? (shared ? 'shared' : 'single')}:${width}:${height}` : null;
+      ? `${fixture ?? (reversible ? 'reversible' : shared ? 'shared' : 'single')}:${width}:${height}` : null;
   }
   const copyPoses = (plans: StencilPlacementPlans): StencilPlacementPlans => ({
     top: isValidPlacement(plans.top) ? { ...plans.top } : null,
@@ -466,6 +469,12 @@ export const useConfigStore = defineStore("config", () => {
       const oldest = retainedPlacementStates.keys().next();
       if (!oldest.done) retainedPlacementStates.delete(oldest.value);
     }
+  }
+  function takePlacementState(key: string | null): PlacementState | undefined {
+    if (!key) return undefined;
+    const state = retainedPlacementStates.get(key);
+    retainedPlacementStates.delete(key);
+    return state;
   }
   const stencilPlacementHasDrafts = computed(() => sharedStencilSheetActive(config.value)
     && !!(stencilPlacementDrafts.value.top || stencilPlacementDrafts.value.bottom));
@@ -585,15 +594,13 @@ export const useConfigStore = defineStore("config", () => {
     const fixture = current[3];
     if (fixture) {
       // Resizing one fixture only invalidates that face's own sheet pose.
-      const retained = incoming ? retainedPlacementStates.get(incoming) : undefined;
-      if (incoming) retainedPlacementStates.delete(incoming);
+      const retained = takePlacementState(incoming);
       retainPlacementState(outgoing, { confirmed: { ...emptyPlacementPlans(), [fixture]: confirmed[fixture] }, drafts: emptyPlacementPlans() });
       c.stencilPlacements = { ...c.stencilPlacements, [fixture]: retained?.confirmed[fixture] ?? null };
       return;
     }
     retainPlacementState(outgoing, { confirmed, drafts: copyPoses(stencilPlacementDrafts.value) });
-    const retained = incoming ? retainedPlacementStates.get(incoming) : undefined;
-    if (incoming) retainedPlacementStates.delete(incoming);
+    const retained = takePlacementState(incoming);
     const fromSingle = current[2] && !previous[2] && current[0] === previous[0] && current[1] === previous[1];
     c.stencilPlacements = retained?.confirmed ?? emptyPlacementPlans();
     const source = previous[3] && c.jigFixtures
@@ -977,6 +984,7 @@ export const useConfigStore = defineStore("config", () => {
     config.value.jigPrintSide = 'top';
     config.value.jigTrayMode = 'single';
     config.value.jigFixtures = null;
+    config.value.jigReversibleSettings = null;
     config.value.componentReliefRegions = emptyReliefPlans();
   }
 
@@ -1102,41 +1110,70 @@ export const useConfigStore = defineStore("config", () => {
     const c = config.value;
     if (side === c.jigPrintSide && trayMode === c.jigTrayMode) return;
     const wasSeparate = isSeparateJig(c);
-    const willSeparate = isSeparateJig({ ...c, jigTrayMode: trayMode });
+    const next = { ...c, jigTrayMode: trayMode };
+    const willSeparate = isSeparateJig(next);
+    const wasReversible = isReversibleJig(c);
+    const willReversible = isReversibleJig(next);
+    const switchingReversible = wasReversible !== willReversible;
     const outgoingSide = c.jigPrintSide;
     const outgoing = pickJigFixture(c);
+    const previousPoses = c.stencilPlacements;
+    const previousFixtures = c.jigFixtures;
     history.breakGroup();
     switchingFixture = true;
     try {
       if (wasSeparate && c.jigFixtures) c.jigFixtures = { ...c.jigFixtures, [outgoingSide]: outgoing };
+      if (wasSeparate && !willSeparate && c.jigFixtures) {
+        for (const face of STENCIL_SIDES) {
+          const settings = c.jigFixtures[face];
+          retainPlacementState(placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, face]), {
+            confirmed: { ...emptyPlacementPlans(), [face]: previousPoses[face] },
+            drafts: emptyPlacementPlans(),
+          });
+        }
+      } else if (switchingReversible) {
+        retainPlacementState(placementContextKey(placementContext()), {
+          confirmed: copyPoses(previousPoses), drafts: copyPoses(stencilPlacementDrafts.value),
+        });
+      }
+      if (wasReversible && !willReversible) c.jigReversibleSettings = outgoing;
+
       if (willSeparate && !c.jigFixtures) c.jigFixtures = { top: outgoing, bottom: outgoing };
       c.jigPrintSide = side;
       c.jigTrayMode = trayMode;
       if (wasSeparate && !willSeparate && side !== outgoingSide && c.jigFixtures) {
         showFixture(c.jigFixtures[side]);
       }
+
       if (willSeparate && c.jigFixtures) {
         showFixture(c.jigFixtures[side]);
-        if (!wasSeparate) for (const face of STENCIL_SIDES) {
-          const settings = c.jigFixtures[face];
-          if (settings.stencilSizeX === outgoing.stencilSizeX && settings.stencilSizeY === outgoing.stencilSizeY) continue;
-          const key = placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, face]);
-          c.stencilPlacements = { ...c.stencilPlacements, [face]: (key && retainedPlacementStates.get(key)?.confirmed[face]) || null };
-          if (key) retainedPlacementStates.delete(key);
+        if (!wasSeparate) {
+          const poses = emptyPlacementPlans();
+          for (const face of STENCIL_SIDES) {
+            const settings = c.jigFixtures[face];
+            const key = placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, face]);
+            const retained = takePlacementState(key);
+            const sameSize = settings.stencilSizeX === outgoing.stencilSizeX && settings.stencilSizeY === outgoing.stencilSizeY;
+            poses[face] = retained?.confirmed[face] ?? (sameSize && !previousFixtures ? previousPoses[face] : null);
+          }
+          c.stencilPlacements = poses;
+          stencilPlacementDrafts.value = emptyPlacementPlans();
         }
-      }
-      if (wasSeparate !== willSeparate) {
-        invalidateStencilSizeReview(true);
-        if (wasSeparate && c.jigFixtures) {
-          const peer = side === 'top' ? 'bottom' : 'top';
-          const settings = c.jigFixtures[peer];
-          if (settings.stencilSizeX !== c.stencilSizeX || settings.stencilSizeY !== c.stencilSizeY) {
-            const key = placementContextKey([settings.stencilSizeX, settings.stencilSizeY, false, peer]);
-            retainPlacementState(key, { confirmed: { ...emptyPlacementPlans(), [peer]: c.stencilPlacements[peer] }, drafts: emptyPlacementPlans() });
-            c.stencilPlacements = { ...c.stencilPlacements, [peer]: null };
+      } else if (switchingReversible || wasSeparate) {
+        const remembered = willReversible ? c.jigReversibleSettings : null;
+        if (remembered) showFixture(remembered);
+        const retained = switchingReversible ? takePlacementState(placementContextKey(placementContext())) : undefined;
+        const poses = emptyPlacementPlans();
+        if (!remembered && !retained) {
+          for (const face of STENCIL_SIDES) {
+            const settings = wasSeparate ? c.jigFixtures?.[face] ?? outgoing : outgoing;
+            if (settings.stencilSizeX === c.stencilSizeX && settings.stencilSizeY === c.stencilSizeY) poses[face] = previousPoses[face];
           }
         }
+        c.stencilPlacements = retained?.confirmed ?? poses;
+        stencilPlacementDrafts.value = retained?.drafts ?? emptyPlacementPlans();
       }
+      if (wasSeparate !== willSeparate || switchingReversible) invalidateStencilSizeReview(true);
     } finally { switchingFixture = false; }
   }
 

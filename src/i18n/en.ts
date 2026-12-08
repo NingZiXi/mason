@@ -651,6 +651,7 @@ export default {
     metricsTitle: "Material estimate",
     metricsClose: "Close",
     metricsLoading: "Calculating…",
+    metricsPlacementPending: "Confirm board position",
     total: "Total",
     metricsDensity: "Estimated at PLA density 1.24 g/cm³; volume is exact from geometry"
   },

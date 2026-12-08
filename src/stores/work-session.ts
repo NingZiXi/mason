@@ -22,6 +22,7 @@ export const useWorkSessionStore = defineStore('work-session', () => {
       if (key === 'pryNotchSides') return normalizePryNotchSides(job.pryNotchSides).join(',');
       if (key === 'panelGrid' || key === 'stencilPlacements') return JSON.stringify(value);
       if (key === 'jigFixtures') return job.jigTrayMode === 'separate' ? JSON.stringify(value) : null;
+      if (key === 'jigReversibleSettings') return null;
       if (key === 'componentReliefRegions') return reliefPlans.value;
       // Both trays are exported together. Selecting which one to view is not an edit.
       if (key === 'jigPrintSide' && (sharedStencilSheetActive(config.config) || exportsBothJigSides(config.config))) return null;

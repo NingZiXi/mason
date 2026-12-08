@@ -1,7 +1,7 @@
 import type { AppConfig } from '../stores/config';
 import { exportsBothJigSides, isSeparateJig, jigConfigForSide } from './jig-printing';
 import type { ModelExportPart } from './model-export';
-import { activeReliefRegions } from './component-relief';
+import { activeReliefRegions, type JigPrintSide } from './component-relief';
 import { activeBoardPlacement, sharedStencilSheetActive, stencilPlacementStatus, isValidPlacement, STENCIL_SIDES, type StencilPlacementStatus } from './stencil-placement';
 
 export type PlacementExportStatus = StencilPlacementStatus | 'photo-size-changed';
@@ -29,8 +29,7 @@ export function placementExportStatus(source: { config: AppConfig; stencilPlacem
   photoSizeMismatch = false, activeFixtureOnly = false): PlacementExportStatus {
   const { config } = source;
   if (isSeparateJig(config)) {
-    const selected = fixturePlacementStatus(config);
-    if (selected === 'incomplete' && photoSizeMismatch) return 'photo-size-changed';
+    const selected = fixturePlacementStatus(config, photoSizeMismatch);
     if (activeFixtureOnly || selected !== 'ready') return selected;
     return fixturePlacementStatus(jigConfigForSide(config, config.jigPrintSide === 'top' ? 'bottom' : 'top'));
   }
@@ -46,17 +45,26 @@ export function placementExportStatus(source: { config: AppConfig; stencilPlacem
   return status;
 }
 
-export function fixturePlacementStatus(config: AppConfig): StencilPlacementStatus {
-  if (config.stencilPlacementEnabled && !activeBoardPlacement(config)) return 'incomplete';
+export function fixturePlacementStatus(config: AppConfig, photoSizeMismatch = false): PlacementExportStatus {
+  if (config.stencilPlacementEnabled && !activeBoardPlacement(config)) return photoSizeMismatch ? 'photo-size-changed' : 'incomplete';
   return stencilPlacementStatus(config);
 }
 
 /** One slot may print onto an unpopulated underside. With relief enabled,
  * an empty plan for the entire tray still requires a relief or turning it off. */
-export function jigReliefReady(config: AppConfig): boolean {
-  if (config.appMode !== 'jig' || !config.componentReliefEnabled) return true;
-  if (!sharedStencilSheetActive(config) && !exportsBothJigSides(config)) return activeReliefRegions(config).length > 0;
-  return config.componentReliefRegions.top.length > 0 || config.componentReliefRegions.bottom.length > 0;
+export function missingJigRelief(config: AppConfig): JigPrintSide | 'shared' | null {
+  if (config.appMode !== 'jig') return null;
+  if (isSeparateJig(config)) {
+    return STENCIL_SIDES.find(side => {
+      const fixture = jigConfigForSide(config, side);
+      return fixture.componentReliefEnabled && !activeReliefRegions(fixture).length;
+    }) ?? null;
+  }
+  if (!config.componentReliefEnabled) return null;
+  if (sharedStencilSheetActive(config) || exportsBothJigSides(config)) {
+    return config.componentReliefRegions.top.length || config.componentReliefRegions.bottom.length ? null : 'shared';
+  }
+  return activeReliefRegions(config).length ? null : config.jigPrintSide;
 }
 
 /** CAD checks the same physical tray, including collisions and support for

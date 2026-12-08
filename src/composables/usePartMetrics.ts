@@ -15,7 +15,7 @@ export function usePartMetrics<P>(
   snapshot: () => MetricsSnapshot<P> | null,
   isCurrent: (hash: string) => boolean,
   fetchMetrics: (part: string, params: P, signal: AbortSignal) => Promise<PartMetrics>,
-  partKey?: (part: string, params: P) => string,
+  cacheKey?: (part: string, params: P) => string,
 ) {
   const metrics = shallowRef<Record<string, PartMetrics>>({});
   const loading = ref(false);
@@ -56,7 +56,7 @@ export function usePartMetrics<P>(
         const entries: Array<readonly [string, PartMetrics]> = [];
         for (const part of request.parts) {
           if (!current() || requestController.signal.aborted) return;
-          const key = `${part}:${partKey ? partKey(part, request.params) : request.hash}`;
+          const key = cacheKey ? cacheKey(part, request.params) : `${part}:${request.hash}`;
           const result = partCache.get(key) ?? await fetchMetrics(part, request.params, requestController.signal);
           if (!current() || requestController.signal.aborted) return;
           partCache.delete(key);
