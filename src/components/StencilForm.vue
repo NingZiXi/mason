@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useConfigStore } from "../stores/config";
+import { useUiStore } from "../stores/ui";
 import PanelScopePicker from "./PanelScopePicker.vue";
 import MotionCollapse from "./MotionCollapse.vue";
 import { focusParameterControl } from "../lib/focus-parameter-control";
@@ -11,8 +12,10 @@ import SlidingIndicator from "./SlidingIndicator.vue";
 import PryNotchPicker from "./PryNotchPicker.vue";
 
 const store = useConfigStore();
+const ui = useUiStore();
 const { locale, t } = useI18n();
 const c = computed(() => store.config);
+const isLaserMode = computed(() => ui.stencilFabricationMode === 'laser');
 
 // 厚度预设
 const THICKNESS_PRESETS = [
@@ -87,12 +90,31 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
   <div class="stencil-form">
     <!-- 钢网参数 -->
     <div class="section-label">{{ t('stencil.params') }}</div>
+    <div class="fabrication-choice">
+      <span class="field-label">{{ t('stencil.fabricationMethod') }}</span>
+      <div class="fabrication-switch" role="group" :aria-label="t('stencil.fabricationMethod')">
+        <SlidingIndicator />
+        <button type="button" :class="{ active: ui.stencilFabricationMode === '3d' }"
+          :aria-pressed="ui.stencilFabricationMode === '3d'" @click="ui.stencilFabricationMode = '3d'">
+          {{ t('stencil.fdm3d') }}
+        </button>
+        <button type="button" :class="{ active: ui.stencilFabricationMode === 'laser' }"
+          :aria-pressed="ui.stencilFabricationMode === 'laser'" @click="ui.stencilFabricationMode = 'laser'">
+          {{ t('stencil.laserCut') }}
+        </button>
+      </div>
+    </div>
+
+    <details v-if="isLaserMode" class="laser-disclosure">
+      <summary><span class="laser-disclosure-icon" aria-hidden="true">i</span>{{ t('stencil.laserDxfSummary') }}</summary>
+      <p>{{ t('stencil.laserDxfContents') }}</p>
+    </details>
 
     <!-- 拼版口径(仅导入拼版 Gerber 时出现) -->
     <PanelScopePicker />
 
     <!-- PCB 板厚(基础参数,影响卡槽深度与总厚度) -->
-    <div class="field">
+    <div v-if="!isLaserMode" class="field">
       <label for="stencil-pcb-thickness" class="field-label">{{ t('config.pcbThickness') }}</label>
       <el-input-number id="stencil-pcb-thickness"
         :model-value="c.pcbThickness"
@@ -108,7 +130,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     </div>
 
     <!-- 外框形状:跟随板形 / 矩形 -->
-    <div class="field">
+    <div v-if="!isLaserMode" class="field">
       <label class="field-label">{{ t('stencil.frameShape') }}</label>
       <div class="shape-row">
         <SlidingIndicator />
@@ -138,43 +160,37 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     </div>
 
     <!-- 钢网层厚度 -->
-    <div class="field">
+    <div v-if="!isLaserMode" class="field">
       <label for="stencil-thickness" class="field-label">{{ t('stencil.thickness') }}</label>
       <div class="preset-row" role="group" :aria-label="t('stencil.thickness')">
-        <button
-          v-for="p in THICKNESS_PRESETS"
-          :key="p.label"
-          class="preset-btn"
-          :class="{ active: selectedThickness === p.value }"
-          :aria-pressed="selectedThickness === p.value"
-          @click="selectThickness(p.value)"
-        >
+        <button v-for="p in THICKNESS_PRESETS" :key="p.label" class="preset-btn"
+          :class="{ active: selectedThickness === p.value }" :aria-pressed="selectedThickness === p.value"
+          @click="selectThickness(p.value)">
           <span class="preset-name">{{ t(p.label) }}</span>
           <span class="preset-val"><span>{{ p.value }}</span><small>mm</small></span>
         </button>
       </div>
-      <el-input-number
-        id="stencil-thickness"
-        :model-value="c.stencilThickness"
-        :value-on-clear="c.stencilThickness"
-        :min="0.05"
-        :max="1.0"
-        :step="0.05"
-        :precision="2"
-        size="small"
-        style="width: 100%; margin-top: 8px"
-        @update:model-value="updateNumber('stencilThickness', $event)"
-      />
+      <el-input-number id="stencil-thickness" :model-value="c.stencilThickness" :value-on-clear="c.stencilThickness"
+        :min="0.05" :max="1.0" :step="0.05" :precision="2" size="small" style="width: 100%; margin-top: 8px"
+        @update:model-value="updateNumber('stencilThickness', $event)" />
       <div class="thickness-summary">
         <div class="thickness-readout">
-          <span class="thickness-metric">
-            <span>{{ t('stencil.totalThickness') }}</span>
-            <strong class="summary-number">{{ totalThickness }} <small>mm</small></strong>
-          </span>
+          <span class="thickness-metric"><span>{{ t('stencil.totalThickness') }}</span>
+            <strong class="summary-number">{{ totalThickness }} <small>mm</small></strong></span>
           <span class="thickness-breakdown">({{ c.pcbThickness }} + {{ c.stencilThickness }})</span>
         </div>
         <p class="summary-note">{{ thicknessHint }}</p>
       </div>
+    </div>
+    <div v-else class="field">
+      <label for="laser-material-thickness" class="field-label">{{ t('stencil.laserMaterialThickness') }}</label>
+      <el-input-number id="laser-material-thickness" :model-value="c.stencilThickness"
+        :value-on-clear="c.stencilThickness" :min="0.05" :max="1.0" :step="0.01" :precision="2"
+        size="small" style="width: 100%" @update:model-value="updateNumber('stencilThickness', $event)" />
+      <details class="laser-disclosure laser-thickness-disclosure">
+        <summary>{{ t('stencil.laserThicknessSummary') }}</summary>
+        <p>{{ t('stencil.laserMaterialThicknessHint') }}</p>
+      </details>
     </div>
 
     <div class="field">
@@ -222,7 +238,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     </div>
 
     <!-- 取放口(平底梯形:两侧斜坡过渡,底部贴齐 PCB 边缘) -->
-    <InlineHelp id="stencil-pry-notch-help" topic="pryNotch" class="notch-help" :label="t('config.pryNotch')">
+    <InlineHelp v-if="!isLaserMode" id="stencil-pry-notch-help" topic="pryNotch" class="notch-help" :label="t('config.pryNotch')">
       <span class="notch-heading">{{ t('config.pryNotch') }}</span>
       <template #control>
         <PryNotchPicker variant="stencil" />
@@ -238,51 +254,38 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     </button>
 
     <MotionCollapse :open="showAdvanced"><div class="advanced-body">
-      <div class="field-row">
-        <div class="field">
-          <label for="stencil-frame-width" class="field-label">{{ t('stencil.frameWidth') }}</label>
-          <el-input-number id="stencil-frame-width"
-            :model-value="c.stencilFrameWidth" :value-on-clear="c.stencilFrameWidth"
-            @update:model-value="updateNumber('stencilFrameWidth', $event)"
-            :min="3"
-            :max="30"
-            :step="0.5"
-            :precision="1"
-            size="small"
-            style="width: 100%"
-          />
-        </div>
-        <div class="field">
-          <label for="stencil-corner-radius" class="field-label">{{ t('stencil.cornerRadius') }}</label>
-          <el-input-number id="stencil-corner-radius"
-            :model-value="c.stencilCornerRadius" :value-on-clear="c.stencilCornerRadius"
-            @update:model-value="updateNumber('stencilCornerRadius', $event)"
-            :min="0"
-            :max="20"
-            :step="0.5"
-            :precision="1"
-            size="small"
-            style="width: 100%"
-          />
-        </div>
-      </div>
-      <div class="field">
-        <InlineHelp id="stencil-pocketClearanceHint" topic="pocket" :label="t('stencil.pocketClearance')" :text="t('stencil.pocketClearanceHint')">
-          <label for="stencil-pocket-clearance" class="field-label">{{ t('stencil.pocketClearance') }}</label>
-          <template #control>
-            <el-input-number id="stencil-pocket-clearance"
-              :model-value="c.pocketClearance" :value-on-clear="c.pocketClearance"
-              @update:model-value="updateNumber('pocketClearance', $event)"
-              :min="0"
-              :max="2"
-              :step="0.05"
-              :precision="2"
-              size="small"
-              style="width: 100%"
+      <template v-if="!isLaserMode">
+        <div class="field-row">
+          <div class="field">
+            <label for="stencil-frame-width" class="field-label">{{ t('stencil.frameWidth') }}</label>
+            <el-input-number id="stencil-frame-width"
+              :model-value="c.stencilFrameWidth" :value-on-clear="c.stencilFrameWidth"
+              @update:model-value="updateNumber('stencilFrameWidth', $event)"
+              :min="3" :max="30" :step="0.5" :precision="1" size="small" style="width: 100%"
             />
-          </template>
-        </InlineHelp>
-      </div>
+          </div>
+          <div class="field">
+            <label for="stencil-corner-radius" class="field-label">{{ t('stencil.cornerRadius') }}</label>
+            <el-input-number id="stencil-corner-radius"
+              :model-value="c.stencilCornerRadius" :value-on-clear="c.stencilCornerRadius"
+              @update:model-value="updateNumber('stencilCornerRadius', $event)"
+              :min="0" :max="20" :step="0.5" :precision="1" size="small" style="width: 100%"
+            />
+          </div>
+        </div>
+        <div class="field">
+          <InlineHelp id="stencil-pocketClearanceHint" topic="pocket" :label="t('stencil.pocketClearance')" :text="t('stencil.pocketClearanceHint')">
+            <label for="stencil-pocket-clearance" class="field-label">{{ t('stencil.pocketClearance') }}</label>
+            <template #control>
+              <el-input-number id="stencil-pocket-clearance"
+                :model-value="c.pocketClearance" :value-on-clear="c.pocketClearance"
+                @update:model-value="updateNumber('pocketClearance', $event)"
+                :min="0" :max="2" :step="0.05" :precision="2" size="small" style="width: 100%"
+              />
+            </template>
+          </InlineHelp>
+        </div>
+      </template>
 
       <!-- 焊盘后处理 -->
       <div class="section-label">{{ t('stencil.postProcess') }}</div>
@@ -503,6 +506,29 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
 .pad-count dd { margin: 0; }
 .flip-note { display: flex; align-items: flex-start; gap: 6px; }
 .flip-note svg { flex: none; margin-top: 1px; color: var(--text-brand); }
+
+
+.laser-disclosure {
+  margin: 2px 0 14px;
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-md-line-height);
+}
+.laser-disclosure summary { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 28px; color: var(--text-tertiary); cursor: pointer; list-style: none; user-select: none; }
+.laser-disclosure summary::-webkit-details-marker { display: none; }
+.laser-disclosure summary::after { width: 7px; height: 7px; margin-inline-start: 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; content: ''; rotate: 45deg; translate: 0 -2px; transition: rotate var(--motion-fast) var(--ease-out); }
+.laser-disclosure[open] summary::after { rotate: 225deg; translate: 0 2px; }
+.laser-disclosure summary:hover { color: var(--text-brand); }
+.laser-disclosure summary:focus-visible { outline: 2px solid var(--interaction-border); outline-offset: 2px; border-radius: var(--radius-inner); }
+.laser-disclosure-icon { display: inline-grid; width: 17px; height: 17px; place-items: center; border: 1px solid currentColor; border-radius: 50%; font-size: 11px; font-weight: var(--font-weight-strong); }
+.laser-disclosure > p { max-width: 42ch; margin: 3px 0 8px 24px; padding: 8px 10px; border-radius: var(--radius-control); background: var(--surface-well); color: var(--text-secondary); }
+.laser-thickness-disclosure { margin-top: 5px; }
+
+.fabrication-choice { margin-bottom: 16px; }
+.fabrication-switch { --selection-background: var(--control-selection-surface); --selection-border: var(--bg-brand); --selection-shadow: none; --selection-radius: var(--radius-control); position: relative; isolation: isolate; display: flex; gap: 4px; padding: 3px; border: 1px solid var(--surface-line); border-radius: var(--radius-control); background: var(--surface-well); }
+.fabrication-switch button { position: relative; z-index: 1; flex: 1; min-width: 0; min-height: 34px; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--body-sm-font-size); cursor: pointer; transition: var(--control-transition); }
+.fabrication-switch button.active { color: var(--text-brand); font-weight: var(--font-weight-strong); }
+.fabrication-switch button:focus-visible { outline: 2px solid var(--bg-brand); outline-offset: 2px; }
 
 /* 钢网层厚度预设按钮 */
 .preset-row { display: flex; gap: 6px; flex-wrap: wrap; }

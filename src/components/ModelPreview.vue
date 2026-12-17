@@ -26,7 +26,10 @@ import { reviewStencilSizeForExport } from "../lib/stencil-export-review";
 import { reviewOutlineForExport } from "../lib/outline-export-review";
 import { defaultExportName, validExportName } from "../lib/export-name";
 import { exportsBothJigSides, isReversibleJig, isSeparateJig } from '../lib/jig-printing';
-import { modelExportPlan, captureModelExportParts, exportModels, ModelExportError, type ModelPartName, type ModelExportPart, type ModelExportProgress } from "../lib/model-export";
+import { modelExportPlan, captureModelExportParts, exportModels, ModelExportError, type ModelPartName, type ModelExportPart, type ModelExportProgress, type ModelExportFormat } from "../lib/model-export";
+import { serializeStencilDxf, type AperturePolygon } from '../lib/stencil-dxf';
+import { createLaserStencilPreviewGeometry } from '../lib/laser-stencil-preview';
+import { primaryStencilExportFormat } from '../lib/stencil-fabrication';
 import { exportReadiness, firstInvalidJigTray, fixturePlacementStatus, missingJigRelief, placementExportStatus } from "../lib/export-readiness";
 import { createPreviewCameraMotion, createPreviewFramingMotion, matchesPreviewView, type PreviewView } from "../lib/preview-camera-motion";
 import JigFixtureSidePicker from './JigFixtureSidePicker.vue';
@@ -45,6 +48,7 @@ type PreviewName = PartName | "assembly";
 const JIG_PARTS = ["insert", "base", "cover"] as const;
 
 const StencilInspection = defineAsyncComponent(() => import("./StencilInspection.vue"));
+const LASER_PREVIEW_SHEET_MARGIN = 12;
 
 const store = useConfigStore();
 const photoStore = useStencilPhotoStore();
@@ -76,7 +80,7 @@ const activePart = ref<PreviewName>(store.config.appMode === "stencil"
   ? (store.config.stencilPadsTop.length || !store.config.stencilPadsBottom.length ? "stencil_top" : "stencil_bottom")
   : "insert");
 const loading = ref(false);
-const activeExportFormat = ref<'stl' | 'step' | null>(null);
+const activeExportFormat = ref<ModelExportFormat | null>(null);
 const exporting = computed(() => activeExportFormat.value !== null);
 const exportProgress = shallowRef<ModelExportProgress | null>(null);
 const { completed: refreshCompleted, complete: completeRefresh, reset: resetRefresh } = useCompletionFeedback();
@@ -515,6 +519,33 @@ async function renderCurrent(force = false, parameterUpdate = false): Promise<bo
   // 查缓存:同 part + 同 params → 直接用缓存 bytes,跳过 Python 调用
   const cached = partName === "assembly" ? undefined : stlCache.value[partName];
   const hash = paramsHash();
+  if ((partName === 'stencil_top' || partName === 'stencil_bottom') && ui.stencilFabricationMode === 'laser') {
+    loading.value = true;
+    errorMsg.value = null;
+    try {
+      const params = buildScadParams();
+      const inspection = await generationTasks.run<{ openings: AperturePolygon[] }>(
+        'inspect_stencil', {
+          params: { ...previewPartParams(params, partName), laser_cutting: true },
+          part: PART_TO_RUST[partName],
+        }, 'preview');
+      if (seq !== renderSeq || generation !== cacheGeneration || activePart.value !== partName || ui.stencilFabricationMode !== 'laser') return false;
+      const width = Number(params.pcb_size_x ?? store.config.pcbSizeX) + LASER_PREVIEW_SHEET_MARGIN * 2;
+      const height = Number(params.pcb_size_y ?? store.config.pcbSizeY) + LASER_PREVIEW_SHEET_MARGIN * 2;
+      const geometry = createLaserStencilPreviewGeometry(inspection.openings, width, height, store.config.stencilThickness);
+      applyStlToMesh(geometry, `laser:${hash}`, parameterUpdate);
+      loading.value = false;
+      schedulePreload();
+      return true;
+    } catch (e) {
+      if (seq === renderSeq && !isGenerationCancelled(e)) {
+        errorMsg.value = t("preview.renderFailed", { msg: e instanceof Error ? e.message : String(e) });
+      }
+      return false;
+    } finally {
+      if (seq === renderSeq) loading.value = false;
+    }
+  }
   if (!force && cached && cached.paramsHash === partHash(partName)) {
     const geometry = getOrParseGeometry(partName, cached.bytes, cached.paramsHash);
     // Parameters for another part can change while this mesh stays valid.
@@ -1954,6 +1985,10 @@ watch(activePart, () => {
   renderCurrent();
 });
 
+watch(() => ui.stencilFabricationMode, () => {
+  if (appMode.value === 'stencil') renderCurrent();
+});
+
 // Drafts gate both pockets even before the saved CAD parameters change.
 watch(placementPending, scheduleRender);
 
@@ -2139,6 +2174,7 @@ watch(inspectionOpen, resetRefresh);
 const PLA_DENSITY_G_CM3 = 1.24;
 const showMetrics = ref(false);
 const metricsButton = ref<HTMLButtonElement | null>(null);
+let lastDxfKerfWidthMm = 0;
 watch(showModelTools, visible => {
   if (visible) return;
   if (measureMode.value) setMeasureMode(false);
@@ -2409,7 +2445,7 @@ async function ensureOutlineReviewed() {
   return result === 'ready';
 }
 
-function currentExportPlan(fmt: 'stl' | 'step') {
+function currentExportPlan(fmt: ModelExportFormat) {
   const config = store.config;
   return modelExportPlan(config.appMode, fmt, !!config.stencilPadsTop.length, !!config.stencilPadsBottom.length, config);
 }
@@ -2434,7 +2470,37 @@ function checkPlacementForExport() {
   return false;
 }
 
-async function chooseExportProjectName(fmt: 'stl' | 'step', parts: readonly ModelExportPart[]): Promise<string | null> {
+async function chooseDxfKerfWidth(): Promise<number | null> {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      h('p', { class: 'export-name-note' }, t('preview.dxfKerfMessage')),
+      t('preview.dxfKerfTitle'),
+      {
+        inputValue: String(lastDxfKerfWidthMm),
+        inputType: 'number',
+        appendTo: 'body',
+        customClass: 'stencil-review-dialog',
+        confirmButtonClass: 'stencil-review-confirm',
+        cancelButtonClass: 'stencil-review-back',
+        confirmButtonText: t('preview.exportNameConfirm'),
+        cancelButtonText: t('preview.exportNameCancel'),
+        closeOnClickModal: false,
+        inputValidator: (input: string) => {
+          const value = Number(input);
+          return input.trim() !== '' && Number.isFinite(value) && value >= 0 && value <= 2
+            || t('preview.dxfKerfInvalid');
+        },
+      },
+    );
+    lastDxfKerfWidthMm = Number(value);
+    return lastDxfKerfWidthMm;
+  } catch (action) {
+    if (action === 'cancel' || action === 'close') return null;
+    throw action;
+  }
+}
+
+async function chooseExportProjectName(fmt: ModelExportFormat, parts: readonly ModelExportPart[]): Promise<string | null> {
   const message = h('div', [
     h('div', { class: 'export-scope' }, [
       h('div', { class: 'export-scope-heading' }, [
@@ -2478,6 +2544,8 @@ const exportCount = computed(() => {
   const step = exportProgress.value;
   return step?.phase === 'write' ? `${step.current}/${step.total}` : '';
 });
+const primaryExportFormat = computed(() => primaryStencilExportFormat(
+  appMode.value, ui.stencilFabricationMode, ui.defaultExportFormat));
 const exportBusyText = computed(() => {
   const step = exportProgress.value;
   return step?.phase === 'write' ? `${exportCount.value} · ${exportPartLabel(step.part, step.side)}`
@@ -2485,12 +2553,12 @@ const exportBusyText = computed(() => {
 });
 const exportButtonLabel = computed(() => {
   if (activeExportFormat.value) return `${activeExportFormat.value.toUpperCase()} · ${exportBusyText.value}`;
-  const action = `${t('preview.export')} ${ui.defaultExportFormat.toUpperCase()}`;
+  const action = `${t('preview.export')} ${primaryExportFormat.value.toUpperCase()}`;
   return exportState.value === 'success' ? `${t('preview.exportComplete')} · ${action}` : action;
 });
 
 // 导出 STL / STEP:先核对外形与钢网尺寸,再选目录并完整生成文件。
-async function exportAll(fmt: "stl" | "step") {
+async function exportAll(fmt: ModelExportFormat) {
   if (disposed || exportDisabled.value) return;
   if (!checkPlacementForExport()) return;
   const reliefSide = missingJigRelief(store.config);
@@ -2525,10 +2593,12 @@ async function exportAll(fmt: "stl" | "step") {
     if (!await ensureOutlineReviewed() || !verifyCurrent()) return;
     const sheets = separateJigs.value ? STENCIL_SIDES : [undefined];
     for (const side of sheets) if (!await ensureStencilSizeReviewed(side) || !verifyCurrent()) return;
+    const dxfKerfWidth = fmt === 'dxf' ? await chooseDxfKerfWidth() : 0;
+    if (dxfKerfWidth === null || !verifyCurrent()) return;
     const parentDir = await open({
       directory: true,
       multiple: false,
-      title: fmt === "stl" ? t("preview.exportStl") : t("preview.exportStep"),
+      title: fmt === "stl" ? t("preview.exportStl") : fmt === "step" ? t("preview.exportStep") : t("preview.exportDxf"),
     });
     if (!parentDir || Array.isArray(parentDir) || !verifyCurrent()) return;
     const projectName = await chooseExportProjectName(fmt, parts);
@@ -2543,11 +2613,31 @@ async function exportAll(fmt: "stl" | "step") {
     }
 
     // Reuse preview bytes only when their part key matches this captured geometry.
-    const exportParts = captureModelExportParts(store.config, parts, fmt === 'stl'
+    let exportParts = captureModelExportParts(store.config, parts, fmt === 'stl'
       ? (part, params) => {
         const cached = stlCache.value[part];
         return cached?.paramsHash === partHash(part, params) ? cached.bytes : undefined;
       } : undefined);
+    if (fmt === 'dxf') {
+      const dxfParts: typeof exportParts = [];
+      for (const part of exportParts) {
+        if (!stillCurrent()) return;
+        const inspection = await generationTasks.run<{ openings: AperturePolygon[] }>(
+          'inspect_stencil', {
+            params: {
+              ...part.params,
+              dxf_kerf_compensation_mm: dxfKerfWidth,
+              laser_cutting: true,
+            },
+            part: part.rust,
+          }, 'preview');
+        if (!verifyCurrent()) return;
+        if (!inspection.openings.length) throw new Error(t('preview.dxfNoOpenings'));
+        const bytes = new TextEncoder().encode(serializeStencilDxf(inspection.openings));
+        dxfParts.push({ ...part, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) });
+      }
+      exportParts = dxfParts;
+    }
     const needsTrayCheck = exportParts.some(({ name, params }) => name === 'insert' && (params.reversible_jig_tray
       || params.component_relief_regions.some(region => region.overhang) || params.component_relief_regions_peer.some(region => region.overhang)));
     if (appMode.value === 'jig' && (separateJigs.value || store.config.stencilPlacementEnabled || needsTrayCheck)) {
@@ -2571,7 +2661,7 @@ async function exportAll(fmt: "stl" | "step") {
       ElMessage.success({
         appendTo: containerEl.value,
         customClass: "model-export-success",
-        message: t(fmt === "stl" ? "preview.exported" : "preview.exportedStep", { n: parts.length, dir: exportDir }),
+        message: t(fmt === 'stl' ? 'preview.exported' : fmt === 'step' ? 'preview.exportedStep' : 'preview.exportedDxf', { n: parts.length, dir: exportDir }),
         duration: 2800,
       });
     }
@@ -2697,7 +2787,7 @@ watch(partTabs, (tabs) => {
             :disabled="exportDisabled"
             v-app-tooltip="exportButtonLabel"
             :aria-label="exportButtonLabel"
-            @click="exportAll(ui.defaultExportFormat)">
+            @click="exportAll(primaryExportFormat)">
             <ActionStatusIcon :state="exportState">
               <svg viewBox="0 0 16 16" width="14" height="14">
                 <path d="M3 3v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6l-3-3H4a1 1 0 0 0-1 1zM6 3v3h4M8 8v3M6.5 9.5L8 11l1.5-1.5"
@@ -2711,7 +2801,7 @@ watch(partTabs, (tabs) => {
               <span :class="{ 'is-visible': exportState === 'success' }">{{ t('preview.exportComplete') }}</span>
             </span>
           </button>
-          <el-dropdown trigger="click" :disabled="exportDisabled" @command="(f: string | number | object) => exportAll(f as 'stl' | 'step')">
+          <el-dropdown trigger="click" :disabled="exportDisabled" @command="(f: string | number | object) => exportAll(f as ModelExportFormat)">
             <button class="action-btn primary export-format-toggle" :disabled="exportDisabled" v-app-tooltip="t('preview.exportOptions')" :aria-label="t('preview.exportOptions')">
               <svg class="caret" viewBox="0 0 16 16" width="10" height="10">
                 <path d="M4 6.5l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
@@ -2721,6 +2811,7 @@ watch(partTabs, (tabs) => {
             <el-dropdown-menu>
               <el-dropdown-item command="stl" :disabled="exportDisabled">{{ t('preview.exportStl') }}</el-dropdown-item>
               <el-dropdown-item command="step" :disabled="exportDisabled">{{ t('preview.exportStep') }}</el-dropdown-item>
+              <el-dropdown-item v-if="appMode === 'stencil'" command="dxf" :disabled="exportDisabled">{{ t('preview.exportDxf') }}</el-dropdown-item>
             </el-dropdown-menu>
           </template>
           </el-dropdown>

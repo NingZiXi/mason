@@ -47,6 +47,7 @@ pub struct ComponentReliefRegion {
 }
 
 fn is_false(value: &bool) -> bool { !value }
+fn is_zero(value: &f64) -> bool { *value == 0.0 }
 
 /// Jig-mode board position on an off-centre or multi-board stencil (mm, quarter turns).
 /// The printing-view board is turned `quarter` × 90° counter-clockwise, then moved
@@ -180,6 +181,12 @@ pub struct ScadParams {
     /// 焊盘开孔缩小百分比(0~50,默认 10)
     #[serde(default = "default_pad_shrink")]
     pub pad_shrink: f64,
+    /// Optional measured laser kerf width (mm); applied only by DXF aperture inspection.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dxf_kerf_compensation_mm: f64,
+    /// Disable 3D board-pocket and frame clipping when preparing laser-cut apertures.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub laser_cutting: bool,
     /// 钢网边框宽(PCB 到外框边缘,mm,默认 8)
     #[serde(default = "default_stencil_frame_width")]
     pub stencil_frame_width: f64,
@@ -747,6 +754,36 @@ async fn dropped_zip_reaches_the_webview_as_original_binary_bytes() {
 mod parameter_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dxf_kerf_compensation_defaults_off_and_roundtrips_mm() {
+        let mut raw = json!({
+            "pcb_size_x": 20, "pcb_size_y": 20, "pcb_thickness": 1.6,
+            "pcb_pocket_clearance": 0.2, "screw_spacing": 40,
+            "base_height": 4, "top_cover_height": 4, "jig_size": 100
+        });
+        let defaults: ScadParams = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(defaults.dxf_kerf_compensation_mm, 0.0);
+        raw["dxf_kerf_compensation_mm"] = json!(0.12);
+        let params: ScadParams = serde_json::from_value(raw).unwrap();
+        assert_eq!(params.dxf_kerf_compensation_mm, 0.12);
+        assert_eq!(serde_json::to_value(params).unwrap()["dxf_kerf_compensation_mm"], json!(0.12));
+    }
+
+    #[test]
+    fn laser_cutting_mode_defaults_off_and_roundtrips() {
+        let mut raw = json!({
+            "pcb_size_x": 20, "pcb_size_y": 20, "pcb_thickness": 1.6,
+            "pcb_pocket_clearance": 0.2, "screw_spacing": 40,
+            "base_height": 4, "top_cover_height": 4, "jig_size": 100
+        });
+        let defaults: ScadParams = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!defaults.laser_cutting);
+        raw["laser_cutting"] = json!(true);
+        let params: ScadParams = serde_json::from_value(raw).unwrap();
+        assert!(params.laser_cutting);
+        assert_eq!(serde_json::to_value(params).unwrap()["laser_cutting"], json!(true));
+    }
 
     #[test]
     fn stencil_filter_defaults_on_and_respects_explicit_disable() {

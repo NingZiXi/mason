@@ -23,6 +23,30 @@ describe('export file scope', () => {
       `stencil_top.${fmt}`, `stencil_bottom.${fmt}`,
     ]);
   });
+  it('plans one DXF aperture file for each imported stencil face', () => {
+    expect(modelExportPlan('stencil', 'dxf', true, true).map(part => part.filename)).toEqual([
+      'stencil_top.dxf', 'stencil_bottom.dxf',
+    ]);
+    expect(modelExportPlan('stencil', 'dxf', true, false).map(part => part.filename)).toEqual(['stencil_top.dxf']);
+    expect(modelExportPlan('stencil', 'dxf', false, true).map(part => part.filename)).toEqual(['stencil_bottom.dxf']);
+    expect(() => modelExportPlan('jig', 'dxf', true, true)).toThrow('DXF export is only available for PCB stencils');
+  });
+
+  it('writes generated DXF bytes through the existing atomic export transaction', async () => {
+    const { invoke, options } = setup();
+    const bytes = new TextEncoder().encode('DXF aperture paths').buffer;
+    const dxfParts = modelExportPlan('stencil', 'dxf', true, true).map(part => ({ ...part, bytes }));
+    await expect(exportModels({ ...options, parts: dxfParts })).resolves.toBe('C:\\export\\board');
+    expect(invoke).toHaveBeenCalledWith('begin_model_export', {
+      parentDir: 'C:\\export', name: 'board', filenames: ['stencil_top.dxf', 'stencil_bottom.dxf'],
+    });
+    expect(invoke.mock.calls.filter(([command]) => command === 'write_file_bytes')).toEqual([
+      ['write_file_bytes', { path: 'C:\\export\\.mason-export-ours.tmp\\stencil_top.dxf', bytes }],
+      ['write_file_bytes', { path: 'C:\\export\\.mason-export-ours.tmp\\stencil_bottom.dxf', bytes }],
+    ]);
+    expect(invoke).toHaveBeenCalledWith('commit_model_export', { token: 'ours' });
+  });
+
   it.each([
     [true, false, ['stencil_top.stl']], [false, true, ['stencil_bottom.stl']],
     [true, true, ['stencil_top.stl', 'stencil_bottom.stl']], [false, false, ['stencil_top.stl']],

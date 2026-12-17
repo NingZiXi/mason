@@ -69,6 +69,9 @@ pub fn display_path(path: &Path) -> String {
 
 fn valid_filename(filename: &str) -> bool {
     let Some((stem, extension)) = filename.rsplit_once('.') else { return false; };
+    if extension == "dxf" {
+        return matches!(stem, "stencil_top" | "stencil_bottom");
+    }
     matches!(extension, "stl" | "step")
         && matches!(stem,
             "jig_base" | "jig_pcb_insert" | "jig_top_cover" |
@@ -335,6 +338,33 @@ mod tests {
         assert!(!staging.exists());
         assert!(Path::new(&other.directory).is_dir());
         manager.abort(&other.token).unwrap();
+    }
+
+    #[test]
+    fn validates_laser_stencil_dxf_filenames() {
+        assert!(valid_filename("stencil_top.dxf"));
+        assert!(valid_filename("stencil_bottom.dxf"));
+        assert!(!valid_filename("jig_base.dxf"));
+        assert!(!valid_filename("stencil_top.exe"));
+    }
+
+    #[test]
+    fn transaction_publishes_both_stencil_dxf_files() {
+        let root = Sandbox::new();
+        let mut manager = ExportTransactions::default();
+        let filenames = vec!["stencil_top.dxf".to_owned(), "stencil_bottom.dxf".to_owned()];
+        let transaction = manager.begin(&root.0, "laser stencil", filenames.clone()).unwrap();
+        let staging = PathBuf::from(&transaction.directory);
+        for filename in &filenames {
+            fs::write(staging.join(filename), b"DXF stencil aperture paths").unwrap();
+        }
+        let destination = manager.commit(&transaction.token).unwrap();
+        for filename in filenames {
+            let path = destination.join(filename);
+            assert_eq!(fs::read(&path).unwrap(), b"DXF stencil aperture paths");
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(destination).unwrap();
     }
 
     #[test]
