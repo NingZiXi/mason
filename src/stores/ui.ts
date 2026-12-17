@@ -10,6 +10,7 @@ import { getSystemLocale, SUPPORTED_LOCALES, type LocalePreference } from "../li
 export type Theme = "light" | "dark" | "system";
 export type Skin = "classic" | "sakura";
 export type ExportFormat = "stl" | "step";
+export type StencilFabricationMode = "3d" | "laser";
 
 const THEME_KEY = "psj_theme";
 const SKIN_KEY = "psj_skin";
@@ -17,6 +18,7 @@ const SAKURA_UNLOCKED_KEY = "psj_sakura_unlocked";
 const LOCALE_KEY = "psj_locale";
 const STARTUP_UPDATES_KEY = "psj_check_updates_on_startup";
 const EXPORT_FORMAT_KEY = "psj_default_export_format";
+const STENCIL_FABRICATION_MODE_KEY = "psj_stencil_fabrication_mode";
 const ONBOARDING_KEY = "psj_onboarding_seen_v1";
 const INSPECTION_ONBOARDING_KEY = "psj_inspection_onboarding_seen_v1";
 
@@ -56,6 +58,7 @@ export const useUiStore = defineStore("ui", () => {
   }
   const checkUpdatesOnStartup = ref(readBoolean(STARTUP_UPDATES_KEY, true));
   const defaultExportFormat = ref<ExportFormat>(readStored<ExportFormat>(EXPORT_FORMAT_KEY, "stl", ["stl", "step"]));
+  const stencilFabricationMode = ref<StencilFabricationMode>(readStored<StencilFabricationMode>(STENCIL_FABRICATION_MODE_KEY, "3d", ["3d", "laser"]));
   const onboardingSeen = ref(readBoolean(ONBOARDING_KEY, false));
   const inspectionOnboardingSeen = ref(readBoolean(INSPECTION_ONBOARDING_KEY, false));
 
@@ -165,10 +168,13 @@ export const useUiStore = defineStore("ui", () => {
   watch(defaultExportFormat, (format) => {
     try { localStorage.setItem(EXPORT_FORMAT_KEY, format); } catch { /* ignore */ }
   });
+  watch(stencilFabricationMode, (mode) => {
+    try { localStorage.setItem(STENCIL_FABRICATION_MODE_KEY, mode); } catch { /* ignore */ }
+  });
 
   return { theme, resolvedTheme, skin, sakuraUnlocked, skinCelebrationActive,
     skinCelebrationWasUnlocked, skinBeforeCelebration, skinCelebrationTarget, setSkin, beginSkinCelebration,
-    previewCelebrationSkin, endSkinCelebration, locale, resolvedLocale, checkUpdatesOnStartup, defaultExportFormat,
+    previewCelebrationSkin, endSkinCelebration, locale, resolvedLocale, checkUpdatesOnStartup, defaultExportFormat, stencilFabricationMode,
     onboardingSeen, dismissOnboarding, inspectionOnboardingSeen, dismissInspectionOnboarding, setTheme, setLocale };
 });
 

@@ -432,6 +432,73 @@ def test_inspection_reports_explicit_and_inferred_filtered_pads():
     assert restored['original'] == report['original']
 
 
+def test_inspection_applies_dxf_kerf_inward_by_half_the_measured_width():
+    params = dict(BASE_PARAMS, pcb_size_x=10, pcb_size_y=10,
+                  stencil_pads_bottom=[_paste_pad(shapely_box(-2, -2, 2, 2), kind="rect")],
+                  pad_shrink=0, stencil_filter_test_points=False, stencil_stagger=False,
+                  stencil_grid=False, dxf_kerf_compensation_mm=0.2)
+    report = jg.inspect_stencil(params, "bottom")
+    opening = _inspection_geom(report["openings"])
+    assert opening.bounds == pytest.approx((-1.9, -1.9, 1.9, 1.9))
+
+
+def test_laser_inspection_does_not_clip_openings_to_3d_pocket_or_frame():
+    params = dict(BASE_PARAMS, pcb_size_x=10, pcb_size_y=10,
+                  stencil_size=0, stencil_size_x=0, stencil_size_y=0,
+                  stencil_frame_width=0.1, stencil_corner_radius=0,
+                  stencil_frame_shape="rect", pocket_clearance=0.2,
+                  stencil_pads_bottom=[_paste_pad(shapely_box(5.1, -0.5, 6.1, 0.5), kind="rect")],
+                  pad_shrink=0, stencil_filter_test_points=False, stencil_stagger=False,
+                  stencil_grid=False)
+    fixture_opening = _inspection_geom(jg.inspect_stencil(params, "bottom")["openings"])
+    laser_opening = _inspection_geom(
+        jg.inspect_stencil(dict(params, laser_cutting=True), "bottom")["openings"])
+    assert fixture_opening.bounds == pytest.approx((5.1, -0.5, 5.2, 0.5))
+    assert laser_opening.bounds == pytest.approx((5.1, -0.5, 6.1, 0.5))
+
+
+def test_inspection_rejects_kerf_compensation_that_erases_an_opening():
+    params = dict(BASE_PARAMS, pcb_size_x=10, pcb_size_y=10,
+                  stencil_pads_bottom=[_paste_pad(shapely_box(-.1, -.1, .1, .1), kind="rect")],
+                  pad_shrink=0, stencil_filter_test_points=False, stencil_stagger=False,
+                  stencil_grid=False, dxf_kerf_compensation_mm=0.4)
+    with pytest.raises(ValueError, match="kerf compensation removes stencil apertures"):
+        jg.inspect_stencil(params, "bottom")
+
+
+def test_inspection_rejects_invalid_dxf_kerf_compensation():
+    params = dict(BASE_PARAMS, stencil_pads_bottom=[_paste_pad(shapely_box(-2, -2, 2, 2), kind="rect")],
+                  dxf_kerf_compensation_mm=-0.1)
+    with pytest.raises(ValueError, match="DXF kerf compensation"):
+        jg.inspect_stencil(params, "bottom")
+
+
+def test_inspection_applies_dxf_kerf_inward_by_half_the_measured_width():
+    params = dict(BASE_PARAMS, pcb_size_x=10, pcb_size_y=10,
+                  stencil_pads_bottom=[_paste_pad(shapely_box(-2, -2, 2, 2), kind="rect")],
+                  pad_shrink=0, stencil_filter_test_points=False, stencil_stagger=False,
+                  stencil_grid=False, dxf_kerf_compensation_mm=0.2)
+    report = jg.inspect_stencil(params, "bottom")
+    opening = _inspection_geom(report["openings"])
+    assert opening.bounds == pytest.approx((-1.9, -1.9, 1.9, 1.9))
+
+
+def test_inspection_rejects_kerf_compensation_that_erases_an_opening():
+    params = dict(BASE_PARAMS, pcb_size_x=10, pcb_size_y=10,
+                  stencil_pads_bottom=[_paste_pad(shapely_box(-.1, -.1, .1, .1), kind="rect")],
+                  pad_shrink=0, stencil_filter_test_points=False, stencil_stagger=False,
+                  stencil_grid=False, dxf_kerf_compensation_mm=0.4)
+    with pytest.raises(ValueError, match="切缝补偿会使部分开孔消失"):
+        jg.inspect_stencil(params, "bottom")
+
+
+def test_inspection_rejects_invalid_dxf_kerf_compensation():
+    params = dict(BASE_PARAMS, stencil_pads_bottom=[_paste_pad(shapely_box(-2, -2, 2, 2), kind="rect")],
+                  dxf_kerf_compensation_mm=-0.1)
+    with pytest.raises(ValueError, match="DXF 激光切缝补偿宽度"):
+        jg.inspect_stencil(params, "bottom")
+
+
 def test_inspection_preserves_clear_polarity_and_interior_rings():
     params = dict(BASE_PARAMS, stencil_pads_bottom=[
         _paste_pad(shapely_box(-2, -2, 2, 2), kind='rect'),

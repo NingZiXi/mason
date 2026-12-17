@@ -6,6 +6,7 @@ import { buildScadParams, previewPartParams } from './model-params';
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
 export type ModelPartName = 'base' | 'insert' | 'cover' | 'stencil_top' | 'stencil_bottom';
+export type ModelExportFormat = 'stl' | 'step' | 'dxf';
 
 export interface ModelExportPart {
   /** UI part identifier, used to translate errors and progress labels. */
@@ -18,8 +19,11 @@ export interface ModelExportPart {
 }
 
 /** The confirmation and the writer use the same ordered list, independent of the visible tab. */
-export function modelExportPlan(mode: 'jig' | 'stencil', fmt: 'stl' | 'step', hasTop: boolean, hasBottom: boolean,
+export function modelExportPlan(mode: 'jig' | 'stencil', fmt: ModelExportFormat, hasTop: boolean, hasBottom: boolean,
   jig?: Pick<AppConfig, 'appMode' | 'jigTrayMode' | 'stencilSharedSheet' | 'stencilPlacementEnabled'>): ModelExportPart[] {
+  if (fmt === 'dxf' && mode !== 'stencil') {
+    throw new Error('DXF export is only available for PCB stencils');
+  }
   if (mode === 'jig') {
     if (jig && exportsBothJigSides(jig)) {
       const reversible = isReversibleJig(jig);

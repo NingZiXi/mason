@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as Vue from 'vue';
 import { createRenderer, defineComponent, h, markRaw, nextTick, ref, type Component } from 'vue';
+import { vi } from 'vitest';
 import { createPinia, disposePinia, setActivePinia } from 'pinia';
 import { readFileSync } from 'node:fs';
 import { compileScript, parse } from '@vue/compiler-sfc';
@@ -10,7 +11,10 @@ import * as focusParameter from '../focus-parameter-control';
 import * as ejectHole from '../eject-hole';
 import * as componentRelief from '../component-relief';
 import * as padOverrides from '../pad-overrides';
+import * as uiStore from '../../stores/ui';
+import { useWorkSessionStore } from '../../stores/work-session';
 import { useConfigStore, type AppMode } from '../../stores/config';
+import { useUiStore } from '../../stores/ui';
 
 // Compile actual browser templates rather than Vitest's SSR-only SFC output.
 const empty = defineComponent({ render: () => null });
@@ -27,6 +31,7 @@ function loadForm(name: 'ConfigForm' | 'StencilForm'): Component {
     if (dependency === 'element-plus') return { ElSwitch: empty };
     if (dependency === 'vue-i18n') return { useI18n: () => ({ locale: ref('en-US'), t: (key: string) => key }) };
     if (dependency.endsWith('/stores/config')) return config;
+    if (dependency.endsWith('/stores/ui')) return uiStore;
     if (dependency.endsWith('/lib/focus-parameter-control')) return focusParameter;
     if (dependency.endsWith('/lib/eject-hole')) return ejectHole;
     if (dependency.endsWith('/lib/component-relief')) return componentRelief;
@@ -69,8 +74,11 @@ const text = (root: Node): string => root.text + root.children.map(text).join(''
 const click = (element: Node) => (element.props.onClick as () => void)();
 let pinia: ReturnType<typeof createPinia>;
 const mounted: Array<() => void> = [];
-beforeEach(() => { pinia = createPinia(); setActivePinia(pinia); });
-afterEach(() => { mounted.splice(0).forEach(unmount => unmount()); disposePinia(pinia); });
+beforeEach(() => {
+  pinia = createPinia(); setActivePinia(pinia);
+  vi.stubGlobal('document', { documentElement: { setAttribute() {}, classList: { toggle() {} } } });
+});
+afterEach(() => { mounted.splice(0).forEach(unmount => unmount()); disposePinia(pinia); vi.unstubAllGlobals(); });
 
 function mountForms(initialMode: AppMode) {
   const mode = ref(initialMode);
@@ -108,6 +116,44 @@ function mountForms(initialMode: AppMode) {
 }
 
 describe('parameter form editing', () => {
+  it('switches the PCB stencil workflow without changing stencil geometry settings', async () => {
+    const store = useConfigStore();
+    const ui = useUiStore();
+    const session = useWorkSessionStore();
+    await session.initialize();
+    const form = mountForms('stencil');
+    const before = { thickness: store.config.stencilThickness, shrink: store.config.padShrink };
+
+    expect(form.button('stencil.fdm3d').props['aria-pressed']).toBe(true);
+    expect(form.button('stencil.laserCut').props['aria-pressed']).toBe(false);
+    expect(form.numberInput('stencil-pcb-thickness')).toBeTruthy();
+    expect(form.numberInput('stencil-thickness')).toBeTruthy();
+    click(form.button('stencil.laserCut'));
+    await nextTick();
+
+    expect(ui.stencilFabricationMode).toBe('laser');
+    expect(store.config.stencilThickness).toBe(before.thickness);
+    expect(store.config.padShrink).toBe(before.shrink);
+    expect(session.hasUnexportedChanges).toBe(false);
+    expect(form.button('stencil.laserCut').props['aria-pressed']).toBe(true);
+    expect(all(form.root).some(element => element.props.id === 'stencil-pcb-thickness')).toBe(false);
+    expect(all(form.root).some(element => element.props.id === 'stencil-thickness')).toBe(false);
+    expect(all(form.root).some(element => element.props.id === 'laser-material-thickness')).toBe(true);
+    expect(text(form.root)).toContain('stencil.laserDxfContents');
+    click(form.advancedButton());
+    await nextTick();
+    expect(text(form.root)).toContain('stencil.postProcess');
+    expect(all(form.root).some(element => element.props.id === 'stencil-frame-width')).toBe(false);
+    expect(all(form.root).some(element => element.props.id === 'stencil-corner-radius')).toBe(false);
+    expect(all(form.root).some(element => element.props.id === 'stencil-pocket-clearance')).toBe(false);
+    click(form.button('stencil.fdm3d'));
+    await nextTick();
+    expect(form.numberInput('stencil-thickness')).toBeTruthy();
+    expect(form.numberInput('stencil-frame-width')).toBeTruthy();
+    expect(form.numberInput('stencil-corner-radius')).toBeTruthy();
+    expect(form.numberInput('stencil-pocket-clearance')).toBeTruthy();
+    expect(text(form.root)).not.toContain('stencil.laserDxfContents');
+  });
   it('preserves a fractional preset until the user adjusts the global opening scale', async () => {
     const store = useConfigStore();
     store.config.padShrink = 12.5;

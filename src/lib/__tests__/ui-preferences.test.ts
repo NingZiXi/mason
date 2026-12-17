@@ -445,3 +445,26 @@ describe("application preferences", () => {
     expect(ui.resolvedTheme).toBe("light");
   });
 });
+
+
+describe("stencil fabrication preference", () => {
+  it("defaults to 3D printing and persists laser cutting independently from the default 3D file format", async () => {
+    const ui = useUiStore();
+    expect(ui.stencilFabricationMode).toBe("3d");
+    ui.defaultExportFormat = "step";
+    ui.stencilFabricationMode = "laser";
+    await nextTick();
+    expect(disk.get("psj_default_export_format")).toBe("step");
+    expect(disk.get("psj_stencil_fabrication_mode")).toBe("laser");
+
+    setActivePinia(createPinia());
+    const restored = useUiStore();
+    expect(restored.defaultExportFormat).toBe("step");
+    expect(restored.stencilFabricationMode).toBe("laser");
+  });
+
+  it("falls back to 3D printing for an unsupported saved value", () => {
+    disk.set("psj_stencil_fabrication_mode", "plasma");
+    expect(useUiStore().stencilFabricationMode).toBe("3d");
+  });
+});

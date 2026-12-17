@@ -2400,7 +2400,7 @@ def _shape_stencil_pad(geom, polarity, factor):
     return geom.simplify(0.02, preserve_topology=True)
 
 
-def _prepare_stencil_pads(p, side, pocket_poly, audit=False, overlap_inputs=None):
+def _prepare_stencil_pads(p, side, pocket_poly, audit=False, overlap_inputs=None, clip_to_pocket=True):
     """Shared aperture pipeline for manufacturing and the 2D inspection view."""
     pad_shrink = float(p.get("pad_shrink", 0.0)) / 100.0
     global_factor = max(0.05, 1.0 - pad_shrink) if pad_shrink > 0 else 1.0
@@ -2549,13 +2549,13 @@ def _prepare_stencil_pads(p, side, pocket_poly, audit=False, overlap_inputs=None
         pad_geoms = [(_compose_exposures(pad_geoms), "D")]
     dark_geoms = []
     for geom, _ in pad_geoms:
-        g = geom.intersection(pocket_poly)
+        g = geom.intersection(pocket_poly) if clip_to_pocket else geom
         if g.is_empty or g.area < 1e-6:
             continue
         dark_geoms.append(g)
     # User closures are a final editing mask, independent of source exposure
     # order, and must still seal overlapping later dark/open objects.
-    clear_geoms = [g.intersection(pocket_poly) for g in manual_closures]
+    clear_geoms = [g.intersection(pocket_poly) if clip_to_pocket else g for g in manual_closures]
 
     return dark_geoms, clear_geoms, original, filtered
 
@@ -2619,6 +2619,14 @@ def _inspection_overlaps(entries, baseline, clip):
     return sorted(conflicts, key=lambda item: item["sourceIndices"])
 
 
+def _dxf_kerf_compensation_width(params):
+    width = params.get("dxf_kerf_compensation_mm", 0.0)
+    if (isinstance(width, bool) or not isinstance(width, (int, float))
+            or not math.isfinite(width) or width < 0 or width > 2):
+        raise ValueError("DXF 激光切缝补偿宽度必须在 0~2 mm 之间")
+    return float(width)
+
+
 def inspect_stencil(p, side="top"):
     """Return actual aperture masks without OCC solids, meshing or file IO.
 
@@ -2627,16 +2635,32 @@ def inspect_stencil(p, side="top"):
     """
     if side not in ("top", "bottom"):
         raise ValueError("Unknown stencil side")
+    laser_cutting = bool(p.get("laser_cutting", False))
     base, pocket = _stencil_board_polys(p, side)
     overlap_inputs = []
     dark, clear, original, filtered = _prepare_stencil_pads(
-        p, side, pocket, audit=True, overlap_inputs=overlap_inputs)
-    frame = compute_frame_poly(p)
-    if side == "top":
-        frame = shapely_scale_aff(frame, xfact=1.0, yfact=-1.0)
+        p, side, pocket, audit=True, overlap_inputs=overlap_inputs,
+        clip_to_pocket=not laser_cutting)
     raw = _compose_exposures((g, pol) for g, pol, _ in original)
     closed = shapely_union(clear)
-    final = shapely_union(dark).difference(closed).intersection(frame)
+    apertures = shapely_union(dark).difference(closed)
+    if laser_cutting:
+        final = apertures
+        overlap_clip = final
+    else:
+        frame = compute_frame_poly(p)
+        if side == "top":
+            frame = shapely_scale_aff(frame, xfact=1.0, yfact=-1.0)
+        final = apertures.intersection(frame)
+        overlap_clip = pocket.intersection(frame).difference(closed)
+    kerf_width = _dxf_kerf_compensation_width(p)
+    if kerf_width:
+        original_openings = len(_inspection_polygons(final))
+        compensated = final.buffer(-kerf_width / 2, resolution=RES, join_style=1)
+        compensated_openings = _inspection_polygons(compensated)
+        if compensated.is_empty or len(compensated_openings) < original_openings:
+            raise ValueError("切缝补偿会使部分开孔消失，请减小补偿值")
+        final = compensated
     openings = _inspection_polygons(final)
     pads_list = p.get("stencil_pads_bottom", []) if side == "bottom" else p.get("stencil_pads_top", p.get("stencil_pads", []))
     pads = []
@@ -2652,7 +2676,7 @@ def inspect_stencil(p, side="top"):
     overlaps = []
     if overlap_inputs:
         entries, baseline = overlap_inputs[0]
-        overlaps = _inspection_overlaps(entries, baseline, pocket.intersection(frame).difference(closed))
+        overlaps = _inspection_overlaps(entries, baseline, overlap_clip)
     return {
         "side": side, "mirrored": side == "top",
         "outline": _inspection_polygons(base),
