@@ -87,7 +87,8 @@ export function useGerberImportSession(options: {
         filename: outline.filename, sourceFilename: file.name, outlineSource: 'gerber',
         details: { outline: outline.filename, topPaste: stencil?.topPasteFile ?? null, bottomPaste: stencil?.bottomPasteFile ?? null,
           skipped: stencil?.skipped, units: outline.bbox.units, arcs: outline.parse.arcsLinearized,
-          otherOutlines: options.outline.candidates.value.slice(1, 4).map(candidate => candidate.filename) },
+          otherOutlines: options.outline.candidates.value.filter(candidate => candidate.filename !== outline.filename)
+            .slice(0, 3).map(candidate => candidate.filename) },
         isPanel: outline.parse.isPanel, panelGrid: outline.parse.panelGrid,
         hasPads: !!stencil, variants: stencil?.variants ?? outline.variants,
       });

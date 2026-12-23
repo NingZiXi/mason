@@ -82,9 +82,9 @@ export function useGerberOutline() {
   async function processZip(archive: GerberArchive): Promise<{ result: GerberOutlineResult; candidates: OutlineCandidate[] }> {
     const shared = await archive;
     const detected = shared.candidates;
-    const scopes = await shared.outline();
-    if (!scopes) throw new GerberImportError('gerber.outlineNotFound');
-    return { result: finalize(detected[0].filename, scopes), candidates: detected };
+    const parsed = await shared.outline();
+    if (!parsed) throw new GerberImportError('gerber.outlineNotFound');
+    return { result: finalize(parsed.filename, parsed.scopes), candidates: detected };
   }
 
   async function processSingleGerber(file: File): Promise<{ result: GerberOutlineResult; candidates: OutlineCandidate[] }> {

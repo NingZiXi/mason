@@ -100,7 +100,7 @@ export function useGerberStencil() {
 
   async function processZip(archive: GerberArchive): Promise<GerberStencilResult> {
     const shared = await archive;
-    const { filenames, candidates: outlineCands } = shared;
+    const { filenames } = shared;
     const pasteCands = detectPasteFiles(filenames);
 
     if (pasteCands.length === 0) {
@@ -113,11 +113,10 @@ export function useGerberStencil() {
     }
 
     // 板框可选;没有板框时用锡膏层 bbox 作为卡槽形状
-    const outlineFile = outlineCands[0]?.filename ?? null;
-
-    const [topText, bottomText, scopes] = await Promise.all([
+    const [topText, bottomText, outline] = await Promise.all([
       top ? shared.read(top.filename) : null, bottom ? shared.read(bottom.filename) : null, shared.outline(),
     ]);
+    const outlineFile = outline?.filename ?? null;
     const probeFile = filenames.find(name => isArchiveContentFile(name) && /(^|[/\\])FlyingProbeTesting\.json$/i.test(name));
     let probeData: unknown;
     if (probeFile) {
@@ -128,7 +127,7 @@ export function useGerberStencil() {
     return finalize(
       topText,
       bottomText,
-      scopes,
+      outline?.scopes ?? null,
       top?.filename ?? null,
       bottom?.filename ?? null,
       outlineFile ?? "(paste layer bounds)",
