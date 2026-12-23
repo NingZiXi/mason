@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, watch } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 
-const props = defineProps<{ open: boolean; height?: number }>();
+const props = defineProps<{ open: boolean; height?: number; lazy?: boolean }>();
+// Defer expensive controls until first use. Keep them through leave/reopen so
+// the measured height and unfinished input state survive a quick reversal.
+const mounted = ref(!props.lazy || props.open);
 const emit = defineEmits<{ shown: [panel: Element] }>();
 let animation: Animation | undefined;
 let resizeObserver: ResizeObserver | undefined;
@@ -37,7 +40,8 @@ function cancel(el: Element) {
 
 // Capture the current frame before v-show hides the element during leave cancellation.
 // At leave-cancelled time its bounding box can already be zero.
-watch(() => props.open, () => {
+watch(() => props.open, (open) => {
+  if (open) mounted.value = true;
   if (target && animation) cancel(target);
 }, { flush: 'sync' });
 
@@ -131,7 +135,7 @@ onBeforeUnmount(() => {
     @after-enter="(el) => emit('shown', el)" @leave="(el, done) => move(el, done, false)" @enter-cancelled="cancel" @leave-cancelled="cancel">
     <div v-show="open" class="motion-collapse" :class="{ 'has-fixed-height': height !== undefined }" :inert="!open" :aria-hidden="!open"
       :style="height === undefined ? undefined : { height: height + 'px' }">
-      <div class="motion-collapse-content"><slot /></div>
+      <div class="motion-collapse-content"><slot v-if="mounted" /></div>
     </div>
   </Transition>
 </template>

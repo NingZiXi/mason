@@ -129,7 +129,7 @@ watch(() => [c.value.componentReliefEnabled, c.value.pcbOutlinePoints, c.value.a
         </span></span>
       </button>
     </div>
-    <MotionCollapse :id="`${entryId}-settings`" :open="reliefActive" @shown="revealEditorEntry">
+    <MotionCollapse lazy :id="`${entryId}-settings`" :open="reliefActive" @shown="revealEditorEntry">
       <div v-if="boardReady" class="relief-settings jig-feature-body">
         <div class="side-heading">
           <span :id="`${entryId}-print-side`" class="field-label">{{ t('relief.printSide') }}</span>

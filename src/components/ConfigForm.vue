@@ -121,7 +121,7 @@ function revealStencilPlacement(mayFocus: () => boolean) {
 defineExpose({ revealStencilSize, revealStencilPlacement });
 onBeforeUnmount(cancelStencilReveal);
 // Stop an old guide animation when its target changes. Review state lives in the store.
-watch(() => [c.value.gerberFilename, c.value.pcbOutlinePoints, c.value.stencilSizeX, c.value.stencilSizeY], () => {
+watch(() => [c.value.appMode, c.value.gerberFilename, c.value.pcbOutlinePoints, c.value.stencilSizeX, c.value.stencilSizeY], () => {
   cancelStencilReveal();
 });
 const windowSize = computed(() => (windowHalf(store.config) * 2).toFixed(1));
@@ -421,7 +421,7 @@ function applyPreset(id: string) {
       </svg>
     </button>
 
-    <MotionCollapse :open="showAdvanced"><div class="advanced-body">
+    <MotionCollapse lazy :open="showAdvanced"><div class="advanced-body">
       <!-- 托盘几何:凸台/圆角/退件槽 -->
       <div class="section-label">{{ t('config.trayGeometry') }}</div>
       <div class="field-row tray-geometry-fields">

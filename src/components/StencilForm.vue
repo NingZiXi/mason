@@ -253,7 +253,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
       </svg>
     </button>
 
-    <MotionCollapse :open="showAdvanced"><div class="advanced-body">
+    <MotionCollapse lazy :open="showAdvanced"><div class="advanced-body">
       <template v-if="!isLaserMode">
         <div class="field-row">
           <div class="field">

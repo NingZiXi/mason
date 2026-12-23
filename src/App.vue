@@ -10,10 +10,7 @@ import jaLocale from "element-plus/es/locale/lang/ja";
 import koLocale from "element-plus/es/locale/lang/ko";
 import { useConfigStore, type AppMode } from "./stores/config";
 import { useUiStore } from "./stores/ui";
-import ConfigForm from "./components/ConfigForm.vue";
 import GerberImport, { type GerberImportPayload } from "./components/GerberImport.vue";
-import ScrewDiagram from "./components/ScrewDiagram.vue";
-import StencilForm from "./components/StencilForm.vue";
 import PythonSetup from "./components/PythonSetup.vue";
 import HistoryControls from "./components/HistoryControls.vue";
 import SettingsMenu from "./components/SettingsMenu.vue";
@@ -35,6 +32,12 @@ import type { PanelMode } from "./lib/gerber/panel";
 
 const OnboardingTour = defineAsyncComponent(() => import("./components/OnboardingTour.vue"));
 const SkinUnlockCelebration = defineAsyncComponent(() => import("./components/SkinUnlockCelebration.vue"));
+// Mode-specific controls are split from the shell. Each chunk is loaded once
+// on first use and then stays mounted, so later switches have no parse/reflow
+// penalty while the initial WebView has less JavaScript to evaluate.
+const ConfigForm = defineAsyncComponent(() => import("./components/ConfigForm.vue"));
+const ScrewDiagram = defineAsyncComponent(() => import("./components/ScrewDiagram.vue"));
+const StencilForm = defineAsyncComponent(() => import("./components/StencilForm.vue"));
 // Render the application shell without waiting for the 3D engine to evaluate.
 const ModelPreview = defineAsyncComponent(() => import("./components/ModelPreview.vue"));
 
@@ -435,14 +438,8 @@ function slotBodyHeight(id: string): number | undefined {
   return Math.max(0, cardHeights.value[id] - CARD_COLLAPSED - 2);
 }
 
-// Mode-specific forms are mounted after a mode change, so observe their new
-// content too (including advanced sections growing during a transition).
-watch(appMode, async () => {
-  importGuideSequence++;
-  await nextTick();
-  contentObserver?.disconnect();
-  for (const id of CARD_IDS) observeCardContent(id);
-});
+// Both forms keep their controls and ResizeObserver subscriptions across switches.
+watch(appMode, () => { importGuideSequence++; });
 
 async function onGerberLoaded(
   payload: GerberImportPayload & { mode: PanelMode }
@@ -659,11 +656,9 @@ onBeforeUnmount(() => {
           </MotionCollapse>
         </div>
 
-        <!-- Gerber Import (jig mode) -->
-        <template v-if="appMode === 'jig'">
-
         <!-- Config Form -->
-        <div id="slot-config" data-mode-motion="form" class="card-slot mode-card">
+        <div v-show="appMode === 'jig'" :inert="appMode !== 'jig'"
+          id="slot-config" data-mode-motion="form" class="card-slot mode-card">
           <button class="slot-header" :aria-expanded="!collapsed.config" aria-controls="body-config" @click="toggleCollapse('config')">
             <div class="slot-label">
               <span class="slot-step-dot" data-step="2">2</span>
@@ -687,7 +682,8 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Screw Diagram -->
-        <div id="slot-screw" data-mode-motion="screws" class="card-slot mode-card">
+        <div v-show="appMode === 'jig'" :inert="appMode !== 'jig'"
+          id="slot-screw" data-mode-motion="screws" class="card-slot mode-card">
           <button class="slot-header" :aria-expanded="!collapsed.screw" aria-controls="body-screw" @click="toggleCollapse('screw')">
             <div class="slot-label">
               <span class="slot-step-dot" data-step="3">3</span>
@@ -709,11 +705,10 @@ onBeforeUnmount(() => {
           />
           </MotionCollapse>
         </div>
-        </template>
 
         <!-- Stencil Card (stencil mode) -->
-        <template v-if="appMode === 'stencil'">
-        <div id="slot-stencil" data-mode-motion="form" class="card-slot mode-card">
+        <div v-show="appMode === 'stencil'" :inert="appMode !== 'stencil'"
+          id="slot-stencil" data-mode-motion="form" class="card-slot mode-card">
           <button class="slot-header" :aria-expanded="!collapsed.stencil" aria-controls="body-stencil" @click="toggleCollapse('stencil')">
             <div class="slot-label">
               <span class="slot-step-dot" data-step="2">2</span>
@@ -735,7 +730,6 @@ onBeforeUnmount(() => {
           />
           </MotionCollapse>
         </div>
-        </template>
       </aside>
 
       <div

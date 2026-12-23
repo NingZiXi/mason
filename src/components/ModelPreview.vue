@@ -42,6 +42,7 @@ import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { previewPixelRatio } from '../lib/preview-render-quality';
 
 type PartName = ModelPartName;
 type PreviewName = PartName | "assembly";
@@ -297,6 +298,20 @@ let cacheGeneration = 0;
 let pcbEnvironment: THREE.WebGLRenderTarget | null = null;
 
 const { hash: paramsHash, params: buildScadParams, partHash } = createPreviewParameterCache(() => store.config);
+let ignoreNextModeGeometry = false;
+let inspectionWarmupTimer: number | null = null;
+function scheduleInspectionWarmup() {
+  if (inspectionWarmupTimer !== null) window.clearTimeout(inspectionWarmupTimer);
+  inspectionWarmupTimer = null;
+  if (appMode.value !== 'stencil' || inspectionLoaded.value) return;
+  // Warm the small 2D editor chunk after the mode settles. The first click
+  // then mounts an already parsed component instead of competing with the
+  // mode animation and the first stencil mesh.
+  inspectionWarmupTimer = window.setTimeout(() => {
+    inspectionWarmupTimer = null;
+    void import('./StencilInspection.vue');
+  }, 900);
+}
 // A mesh remains valid while the next generation is building, even if its
 // cache entry has already been replaced. Release only after scene replacement.
 const retiredGeometry = new Set<THREE.BufferGeometry>();
@@ -321,10 +336,12 @@ function initThreeScene() {
   cam.position.set(120, 80, 150);  // X 远, Y 中, Z 中 = 倾斜俯视
   cam.lookAt(0, 0, 0);
 
-  const r = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  const pixelRatio = previewPixelRatio();
+  const r = new THREE.WebGLRenderer({ canvas, antialias: pixelRatio >= 1.5, alpha: true });
   // Let CSS own the display size; only the drawing buffer needs resizing.
-  // HiDPI 屏 cap 到 2x:3x 的像素增益肉眼不可辨,填充率/显存开销却翻倍
-  r.setDrawingBufferSize(w, h, Math.min(window.devicePixelRatio || 1, 2));
+  // HiDPI 屏采用按设备能力计算的上限:小型 Mac 优先保住交互帧率,
+  // CSS 尺寸与模型精度不变。
+  r.setDrawingBufferSize(w, h, pixelRatio);
 
   // 灯光
   s.add(new THREE.AmbientLight(0xffffff, 0.6));
@@ -2012,6 +2029,10 @@ function schedulePreload(delay = 1200) {
 }
 
 watchPreviewGeometryChanges(() => store.config, () => {
+  // appMode is present in the shared geometry source for other consumers, but
+  // this viewport already renders the new active part in its mode watcher.
+  // Ignore only that one derived notification to avoid duplicate IPC work.
+  if (ignoreNextModeGeometry) { ignoreNextModeGeometry = false; return; }
   resetRefresh();
   resetExport();
   ++renderSeq; // Invalidate immediately, including during the render debounce.
@@ -2323,7 +2344,7 @@ function onResize() {
   const h = container.clientHeight;
   if (w === 0 || h === 0) return;
   const r = renderer.value;
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  const pixelRatio = previewPixelRatio();
   const ratioChanged = r.getPixelRatio() !== pixelRatio;
   const bufferChanged = canvasEl.value.width !== Math.floor(w * pixelRatio)
     || canvasEl.value.height !== Math.floor(h * pixelRatio);
@@ -2352,6 +2373,7 @@ onMounted(() => {
     stopPreviewResize = observePreviewResize(canvasEl.value.parentElement, onResize);
   }
   if (store.pythonDetected) renderCurrent();
+  scheduleInspectionWarmup();
 });
 
 onBeforeUnmount(() => {
@@ -2374,6 +2396,7 @@ onBeforeUnmount(() => {
   clearStlCache(stlCache.value);
   stlCache.value = {};
   if (preloadTimer !== null) window.clearTimeout(preloadTimer);
+  if (inspectionWarmupTimer !== null) window.clearTimeout(inspectionWarmupTimer);
   controls.value?.removeEventListener("change", onCameraChange);
   controls.value?.removeEventListener("start", onCameraInteraction);
   controls.value?.dispose();
@@ -2714,9 +2737,19 @@ const singlePartTabs = computed(() => partTabs.value.filter(tab => tab.name !== 
 
 // 切换模式时重置 activePart 到该模式的第一个 tab
 watch(appMode, (m) => {
+  // The active-part watcher owns the one foreground render for this switch.
+  // Invalidate background work here, but do not also schedule through the
+  // geometry watcher. This prevents two Python requests racing on every mode
+  // change while preserving the existing cache and preload behavior.
+  ignoreNextModeGeometry = true;
+  ++renderSeq;
+  cancelPreviewTasks(["preload"], true);
+  if (preloadTimer !== null) window.clearTimeout(preloadTimer);
+  preloadTimer = null;
   inspectionOpen.value = false;
   activePart.value = m === "stencil" ? "stencil_top" : "insert";
-});
+  scheduleInspectionWarmup();
+}, { flush: 'sync' });
 
 // tab 列表变化(如重新导入 Gerber)后 activePart 不在列表时回退到第一个
 watch(partTabs, (tabs) => {

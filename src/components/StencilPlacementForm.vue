@@ -204,7 +204,7 @@ const plan = computed(() => {
         <p v-if="shared" class="shared-hint">{{ t('placement.sharedEntryHint') }}</p>
       </template>
     </InlineHelp>
-    <MotionCollapse :id="`${id}-settings`" :open="c.stencilPlacementEnabled">
+    <MotionCollapse lazy :id="`${id}-settings`" :open="c.stencilPlacementEnabled">
       <div class="placement-settings jig-feature-body">
         <p v-if="compact" class="placement-note" role="status">{{ t('placement.compactFrame') }}</p>
         <div v-if="sharedPocketWarning" class="gap-notice" role="status">

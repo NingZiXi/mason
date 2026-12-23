@@ -47,7 +47,7 @@ function revealPanel(panel: Element, control: HTMLButtonElement | null, anchor: 
   pendingReveal = undefined;
   // A nearby help card closing can move this trigger without scrolling its container.
   if (reveal.scrollPositions.some(({ port, top }) => Math.abs(port.scrollTop - top) > 4)) return;
-  if (!anchor) return;
+  if (!anchor || anchor.closest('[inert]')) return;
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
   // Reveal the heading and explanation as a group, stopping before the parameter controls.
   let top = anchor.getBoundingClientRect().top;

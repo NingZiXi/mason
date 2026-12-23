@@ -12,18 +12,18 @@ const iconGroup = ref<HTMLElement[]>([]);
 const icons = new Map<HTMLElement, Animation>();
 
 function animateIcons(previous: Mode, interrupted: boolean) {
+  const poses = new Map<HTMLElement, Keyframe>();
+  for (const element of icons.keys()) {
+    const style = getComputedStyle(element);
+    poses.set(element, { transform: style.transform, opacity: style.opacity });
+  }
   iconGroup.value.forEach(element => {
-    const running = icons.get(element);
-    const style = running ? getComputedStyle(element) : null;
     const wasActive = element.dataset.mode === previous;
     const selected = element.dataset.mode === props.mode;
-    const start: Keyframe = { width: style?.width ?? (wasActive ? '20px' : '0px'),
-      marginRight: style?.marginRight ?? (wasActive ? '7px' : '0px'),
-      transform: style?.transform ?? (wasActive ? 'none' : 'scale(.45)'),
-      opacity: style?.opacity ?? (wasActive ? 1 : 0) };
-    running?.cancel();
-    const finish: Keyframe = { width: selected ? '20px' : '0px',
-      marginRight: selected ? '7px' : '0px', transform: selected ? 'none' : 'scale(.45)',
+    const start = poses.get(element) ?? {
+      transform: wasActive ? 'none' : 'scale(.45)', opacity: wasActive ? 1 : 0 };
+    icons.get(element)?.cancel();
+    const finish: Keyframe = { transform: selected ? 'none' : 'scale(.45)',
       opacity: selected ? 1 : 0 };
     const frames = selected && !interrupted
       ? [start, { ...finish, transform: 'scale(1.13)', offset: .58 },
@@ -58,8 +58,6 @@ onBeforeUnmount(() => {
     <button v-for="kind in (['jig', 'stencil'] as const)" :key="kind" type="button"
       class="mode-btn" :class="{ active: mode === kind }" :aria-pressed="mode === kind"
       @click="mode !== kind && emit('change', kind)">
-      <!-- Reserve both modes' full content width so icon reflow never resizes the rail. -->
-      <span class="mode-sizer" aria-hidden="true"><span />{{ t(`mode.${kind}`) }}</span>
       <span class="mode-content">
         <span ref="iconGroup" class="mode-symbol" :data-mode="kind" aria-hidden="true">
           <ModeIcon :kind="kind" :active="mode === kind" :delay="260" />
@@ -102,24 +100,31 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   cursor: pointer;
 }
-.mode-sizer, .mode-content { grid-area: 1 / 1; display: flex; align-items: center; }
-.mode-sizer { visibility: hidden; gap: 7px; }
-.mode-sizer > span { width: 20px; height: 20px; }
+/* The full group always participates in layout. Move only the label by half
+   the reserved icon + gap instead of reflowing the header on every frame. */
+.mode-content { display: flex; align-items: center; gap: 7px; }
+.mode-label {
+  transform: translateX(-13.5px);
+  transition: transform 160ms cubic-bezier(.4, 0, .7, .3);
+}
+.mode-btn.active .mode-label {
+  transform: none;
+  transition: transform 200ms cubic-bezier(.22, .8, .3, 1) 230ms;
+}
 .mode-symbol {
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   min-width: 0;
-  width: 0;
+  width: 20px;
   height: 20px;
-  margin-right: 0;
   opacity: 0;
   transform: scale(.45);
   color: var(--text-brand);
 }
 .mode-btn.active { color: var(--text-default); }
-.mode-btn.active .mode-symbol { width: 20px; margin-right: 7px; opacity: 1; transform: none; }
+.mode-btn.active .mode-symbol { opacity: 1; transform: none; }
 @media (hover: hover) and (pointer: fine) {
   .mode-btn:not(.active):hover { color: var(--text-secondary); }
 }
