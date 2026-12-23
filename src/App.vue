@@ -539,7 +539,7 @@ onBeforeUnmount(() => {
   <div class="app-shell" :class="{ 'native-windows-frame': nativeWindowsFrame }">
     <header class="app-header" data-tauri-drag-region @dblclick="onHeaderDblClick">
       <div class="header-brand" data-tauri-drag-region>
-        <BrandLogo />
+        <BrandLogo :quiet="tourOpen" />
         <div class="header-titles" data-tauri-drag-region>
           <h1 data-tauri-drag-region>{{ t('app.title') }}</h1>
           <span class="subtitle" :key="appMode" data-tauri-drag-region>

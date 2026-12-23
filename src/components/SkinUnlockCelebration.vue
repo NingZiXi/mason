@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { useI18n } from 'vue-i18n';
+import CrewCursor from './CrewCursor.vue';
 import { useUiStore } from '../stores/ui';
-import { findCelebrationSurface, findCelebrationTarget, type CelebrationSurface } from '../lib/celebration-layout';
-import { celebrationClipPath } from '../lib/celebration-reveal';
+import { findCelebrationSurface, findCelebrationTarget } from '../lib/celebration-layout';
+import {
+  brushWipe, clamp01, crewTrack, GATHER, jumpHeight, onFront, overshoot, rollerWipe, sample, SCENE_MS,
+  squeegeeWipe, STAMPS, wipeBoxes, wipeTransforms, type Point, type Rect, type Track, type Wipe,
+} from '../lib/celebration-choreography';
 
 const ui = useUiStore();
 const { t } = useI18n();
@@ -12,34 +16,31 @@ const { t } = useI18n();
 const targetSkin = ui.skinCelebrationTarget;
 const paintingSakura = targetSkin === 'sakura';
 const scene = ref<HTMLElement | null>(null);
+const ambience = ref<HTMLElement | null>(null);
 const resultCard = ref<HTMLDialogElement | null>(null);
 const phase = ref<'painting' | 'result'>('painting');
 const resultFallback = ref(false);
 const animations = new Set<Animation>();
+const ambient = new Set<Animation>();
 const timers = new Set<ReturnType<typeof setTimeout>>();
 const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 let disposed = false;
 let openingResult = false;
 let transition: ViewTransition | null = null;
-let clipStyle: HTMLStyleElement | null = null;
-let revealFrame = 0;
+let stageStyle: HTMLStyleElement | null = null;
 let sceneStartedAt: number | null = null;
-let sceneClock: Animation | null = null;
-let launchOrigin: Point | null = null;
+const namedChips: HTMLElement[] = [];
 
-type Point = { x: number; y: number };
-type Job = {
-  actor: number;
-  kind: 'paint' | 'edge' | 'accent';
-  rect: CelebrationSurface['rect'];
-  points: Point[];
-  width: number;
-  start: number;
-  duration: number;
-};
-const jobs = ref<Job[]>([]);
-// The crew paints actual panel bounds and carries accents into place. The
-// temporary layers never dispatch clicks, focus or changes to project data.
+type Coat = { id: 'header' | 'sidebar' | 'stage'; tool: 'brush' | 'roller' | 'squeegee'; wipe: Wipe; element: HTMLElement; color: string };
+type Stamp = { element: HTMLElement; rect: Rect; color: string };
+const coats = shallowRef<Coat[]>([]);
+const stamps = shallowRef<Stamp[]>([]);
+const stageRect = shallowRef<Rect>({ left: 0, top: 0, width: innerWidth, height: innerHeight });
+const WET = 210;
+const WAKE = 20, BURST = 34;
+
+// The crew prints the new skin the way Mason's jigs are used: a coat of paint,
+// a squeegee across the board, then the last parts pressed into place.
 const actors = paintingSakura ? [
   { color: '#D85C8A', ink: '#251820', outline: '#8F385A', name: 'Sakura' },
   { color: '#E49AB5', ink: '#583044', outline: '#A35D79', name: 'Mochi' },
@@ -55,91 +56,92 @@ const actors = paintingSakura ? [
   { color: '#E07A3C', ink: '#FFFFFF', outline: '#FBE4D6', name: 'Bubbles' },
   { color: '#2E624B', ink: '#FFFFFF', outline: '#DCEBE2', name: 'Momo' },
 ] as const;
+const lines: Partial<Record<number, { key: string; at: number }>> = {
+  0: { key: 'skin.bubblePaint', at: 820 },
+  2: { key: 'skin.bubblePull', at: 1500 },
+  5: { key: 'skin.bubbleDone', at: 3100 },
+};
+const steps = [
+  { key: 'skin.stepPaint', from: 0, to: 1650 },
+  { key: 'skin.stepPrint', from: 1650, to: 3500 },
+  { key: 'skin.stepTouch', from: 3500, to: SCENE_MS },
+] as const;
 const celebrationStyle = {
   '--celebration-color': actors[0].color,
   '--celebration-accent': actors[3].color,
   '--celebration-soft': paintingSakura ? '#F3D9E4' : '#82B39A',
 };
+let tracks: Track[] = [];
+
+const boxStyle = (rect: Rect) => ({ left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+/** Repeatable scatter: the scene looks lively but never differs between runs. */
+const scatter = (index: number, salt: number) => { const x = Math.sin(index * 127.1 + salt * 311.7) * 43758.5453; return x - Math.floor(x); };
+const particleKind = (index: number) => paintingSakura
+  ? (index % 3 === 0 ? 'is-bubble' : 'is-petal') : (index % 3 === 0 ? 'is-bead' : 'is-leaf');
+const particleColor = (index: number) => [actors[0].color, actors[1].color, actors[3].color][index % 3];
 
 // The pin is an SVG detail inside the actual header Logo, too small to be
 // selected as a standalone control by the visibility helper.
-function launchPoint(): Point | null {
+function launchPoint(): Point {
   const logo = findCelebrationTarget(['.brand-logo']);
   const pin = logo?.element.querySelector('.brand-end')?.getBoundingClientRect();
-  return pin ? { x: pin.left + pin.width / 2, y: pin.top + pin.height / 2 } : logo?.point ?? null;
+  return pin ? { x: pin.left + pin.width / 2, y: pin.top + pin.height / 2 } : logo?.point ?? { x: 40, y: 40 };
 }
 
-function buildJobs() {
-  launchOrigin = launchPoint();
+function plan() {
   const header = findCelebrationSurface(['.app-header']);
-  const sidebar = findCelebrationSurface(['.app-sidebar']);
-  const preview = findCelebrationSurface(['.preview-overlays', '.canvas-container']);
-  if (header) {
-    const rect = header.rect;
-    jobs.value.push({ actor: 0, kind: 'paint', rect, width: rect.height * .88,
-      points: [{ x: 18, y: rect.height / 2 }, { x: rect.width - 18, y: rect.height / 2 }],
-      start: 680, duration: 1600 });
-  }
-  if (sidebar) {
-    const rect = sidebar.rect, gap = Math.min(75, rect.height / 7);
-    // Broad, overlapping roller passes follow the visible sidebar only.
-    const points: Point[] = [];
-    const rows = Math.max(2, Math.ceil((rect.height - gap) / (gap * 1.6)));
-    for (let row = 0; row < rows; row++) {
-      const y = gap / 2 + row * (rect.height - gap) / (rows - 1);
-      points.push({ x: row % 2 ? rect.width - 24 : 24, y }, { x: row % 2 ? 24 : rect.width - 24, y });
-    }
-    jobs.value.push({ actor: 1, kind: 'paint', rect, points, width: gap * 1.8, start: 1000, duration: 2350 });
-  }
+  const sidebar = findCelebrationSurface(['.sidebar-shell']);
+  const preview = findCelebrationSurface(['.app-preview']);
+  const next: Coat[] = [];
+  if (header) next.push({ id: 'header', tool: 'brush', wipe: brushWipe(header.rect), element: header.element, color: actors[0].color });
+  if (sidebar) next.push({ id: 'sidebar', tool: 'roller', wipe: rollerWipe(sidebar.rect), element: sidebar.element, color: actors[1].color });
   if (preview) {
+    // The WebGL workspace extends behind the sidebar; print its exposed part.
     const rect = { ...preview.rect };
-    // The WebGL canvas extends behind the sidebar; use its exposed workspace.
-    if (sidebar) {
-      const left = Math.max(rect.left, sidebar.rect.left + sidebar.rect.width);
-      rect.width -= left - rect.left;
-      rect.left = left;
-    }
+    const left = sidebar ? Math.max(rect.left, sidebar.rect.left + sidebar.rect.width) : rect.left;
+    rect.width -= left - rect.left;
+    rect.left = left;
     if (rect.width >= 100 && rect.height >= 100) {
-      const x = 18, y = 18, right = rect.width - x, bottom = rect.height - y, middle = rect.width / 2, r = 18;
-      for (const [actor, edge, bend] of [[2, x, x + r], [3, right, right - r]] as const) {
-        const direction = actor === 2 ? 1 : -1;
-        // Short arc segments keep both the moving tip and the drawn corners
-        // rounded without giving their timelines different path lengths.
-        const topArc = [3, 2, 1, 0].map(step => {
-          const angle = step * Math.PI / 8;
-          return { x: edge + direction * r * (1 - Math.cos(angle)), y: y + r * (1 - Math.sin(angle)) };
-        });
-        const bottomArc = [1, 2, 3, 4].map(step => {
-          const angle = step * Math.PI / 8;
-          return { x: edge + direction * r * (1 - Math.cos(angle)), y: bottom - r + r * Math.sin(angle) };
-        });
-        jobs.value.push({ actor, kind: 'edge', rect, width: 3,
-          points: [{ x: middle, y }, { x: bend, y }, ...topArc,
-            { x: edge, y: bottom - r }, ...bottomArc, { x: middle, y: bottom }],
-          start: 1450, duration: 2000 });
-      }
+      stageRect.value = rect;
+      next.push({ id: 'stage', tool: 'squeegee', wipe: squeegeeWipe(rect), element: preview.element, color: actors[2].color });
     }
   }
+  coats.value = next;
   const used = new Set<Element>();
-  for (const [actor, selectors] of [
-    [4, ['.export-default', '.brand-logo']],
-    [5, ['.mode-switch .mode-btn.active', '.config-presets .el-select__wrapper', '.settings-btn']],
-  ] as const) {
+  stamps.value = [['.export-actions'], ['.mode-switch', '.settings-btn']].flatMap((selectors, index) => {
     const target = findCelebrationTarget(selectors, used);
-    if (!target) continue;
+    if (!target) return [];
     used.add(target.element);
-    const rect = target.element.getBoundingClientRect();
-    jobs.value.push({ actor, kind: 'accent', rect, width: 0,
-      points: [{ x: rect.width / 2, y: rect.height / 2 }], start: 3050 + (actor - 4) * 240, duration: 640 });
-  }
-}
+    const { left, top, width, height } = target.element.getBoundingClientRect();
+    return [{ element: target.element, rect: { left, top, width, height }, color: actors[4 + index].color }];
+  });
 
-const pathOf = (job: Job) => job.points.map((point, index) => `${index ? 'L' : 'M'}${point.x} ${point.y}`).join(' ');
-const jobStyle = (job: Job) => ({ left: `${job.rect.left}px`, top: `${job.rect.top}px`, width: `${job.rect.width}px`, height: `${job.rect.height}px`, '--paint-color': actors[job.actor].color });
-const glintStyle = (job: Job) => {
-  const point = job.points[job.points.length - 1];
-  return { left: `${job.rect.left + point.x}px`, top: `${job.rect.top + point.y}px`, '--cursor-color': actors[job.actor].color };
-};
+  const origin = launchPoint();
+  const wipe = (id: Coat['id']) => next.find(coat => coat.id === id)?.wipe;
+  const headerWipe = wipe('header'), sidebarWipe = wipe('sidebar'), stageWipe = wipe('stage');
+  const stage = stageRect.value, gap = Math.min(78, stage.width / 7);
+  type Legs = Parameters<typeof crewTrack>[1][number][];
+  tracks = actors.map((_, actor) => {
+    const legs: Legs = [];
+    if (actor === 0 && headerWipe) legs.push({ start: headerWipe.start - 60, end: headerWipe.end, flight: 340, at: (_u, time) => onFront(headerWipe, time, 8, -5) });
+    if (actor === 1 && sidebarWipe) legs.push({ start: sidebarWipe.start - 60, end: sidebarWipe.end, flight: 460,
+      at: (u, time) => onFront(sidebarWipe, time, sidebarWipe.rect.width * .2 * Math.sin(u * Math.PI * 3), -30) });
+    if ((actor === 2 || actor === 3) && stageWipe) legs.push({ start: stageWipe.start - 200, end: stageWipe.end, flight: 780,
+      at: (_u, time) => onFront(stageWipe, time, (actor === 2 ? -1 : 1) * Math.max(20, stageWipe.rect.width / 2 - 70), -26) });
+    const stamp = actor > 3 ? stamps.value[actor - 4] : undefined;
+    if (stamp) {
+      const at = STAMPS[actor - 4], point = { x: stamp.rect.left + stamp.rect.width / 2, y: stamp.rect.top + stamp.rect.height * .6 };
+      // Hover above the control, then press straight down on the beat.
+      legs.push({ start: at - 170, end: at + 180, flight: 640,
+        at: u => ({ x: point.x, y: point.y - 26 * (1 - Math.min(1, u * 2.06)) ** 2 }) });
+    }
+    legs.push({ start: GATHER, end: SCENE_MS, flight: 520, at: (_u, time) => ({
+      x: stage.left + stage.width / 2 + (actor - 2.5) * gap - 12,
+      y: stage.top + stage.height * .56 + (actor % 2 ? 10 : 0) - jumpHeight(time, actor),
+    }) });
+    return crewTrack(origin, legs);
+  });
+}
 
 function later(callback: () => void, delay: number) {
   const timer = setTimeout(() => {
@@ -149,16 +151,12 @@ function later(callback: () => void, delay: number) {
   timers.add(timer);
 }
 
-function animate(element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) {
-  const animation = element.animate(frames, { fill: 'both', ...options });
+type Timing = KeyframeAnimationOptions & { pool?: Set<Animation> };
+function animate(element: Element | null | undefined, frames: Keyframe[], { pool = animations, ...options }: Timing) {
+  if (!element) return;
+  const animation = element.animate(frames, { fill: 'both', easing: 'linear', ...options });
   if (sceneStartedAt !== null) animation.startTime = sceneStartedAt;
-  animations.add(animation);
-  animation.onfinish = () => {
-    if (options.fill === 'forwards') return;
-    animations.delete(animation);
-    animation.cancel();
-  };
-  return animation;
+  pool.add(animation);
 }
 
 function stopScene() {
@@ -166,17 +164,20 @@ function stopScene() {
   timers.clear();
   animations.forEach(animation => animation.cancel());
   animations.clear();
-  cancelAnimationFrame(revealFrame);
-  revealFrame = 0;
-  sceneClock = null;
   transition?.skipTransition();
   transition = null;
-  clipStyle?.remove();
-  clipStyle = null;
+  releaseCapture();
   window.removeEventListener('resize', onLayoutChange);
+  window.removeEventListener('pointerdown', onPointerDown, true);
   document.removeEventListener('scroll', onLayoutChange, true);
   document.removeEventListener('visibilitychange', onVisibilityChange);
-  document.documentElement.classList.remove('skin-renovating');
+}
+
+function releaseCapture() {
+  stageStyle?.remove();
+  stageStyle = null;
+  namedChips.splice(0).forEach(element => { element.style.viewTransitionName = ''; });
+  document.documentElement.classList.remove('skin-renovating', 'skin-capturing');
 }
 
 function onLayoutChange() {
@@ -187,125 +188,189 @@ function onVisibilityChange() {
   if (document.hidden) onLayoutChange();
 }
 
-function decorate(cursor: HTMLElement, layer: HTMLElement, job: Job) {
-  const { rect, start, duration, points } = job;
-  const first = points[0], last = points[points.length - 1];
-  const pose = (point: Point) => `translate3d(${rect.left + point.x - 4}px, ${rect.top + point.y - 3}px, 0)`;
-  const entry = launchOrigin
-    ? { x: launchOrigin.x - rect.left, y: launchOrigin.y - rect.top }
-    : { x: first.x - 80, y: first.y - 90 };
-  // Sample a single gently bowed flight. The tip slows into contact without
-  // braking at an intermediate waypoint, even for the long trip to Export.
-  const dx = first.x - entry.x, dy = first.y - entry.y;
-  const bow = Math.min(1, 46 / (Math.hypot(dx, dy) || 1));
-  const flight = Array.from({ length: 13 }, (_, i) => {
-    const u = i / 12, t = 1 - (1 - u) ** 2, bend = 2 * t * (1 - t) * bow;
-    return { point: { x: entry.x + dx * t - dy * bend, y: entry.y + dy * t + dx * bend },
-      opacity: Math.min(1, u * 4), time: 500 * u };
+/** Captured elements receive no hits of their own, so aim by position. */
+function onPointerDown(event: PointerEvent) {
+  if (phase.value !== 'painting') return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  const skip = scene.value?.parentElement?.querySelector('.skin-skip')?.getBoundingClientRect();
+  const { clientX: x, clientY: y } = event;
+  if (skip && x >= skip.left && x <= skip.right && y >= skip.top && y <= skip.bottom) { void showResult(); return; }
+  if (sceneStartedAt === null) return;
+  const time = Number(document.timeline.currentTime ?? 0) - sceneStartedAt;
+  const reach = tracks.map(({ launch, at }) => {
+    const point = at(time);
+    return time < launch ? Infinity : Math.hypot(point.x + 14 - x, point.y + 18 - y);
   });
-  // Distance-based timing keeps the brush tip and growing stroke together,
-  // including the long vertical legs of the preview frame.
-  const lengths = points.map((point, index) => index ? Math.hypot(point.x - points[index - 1].x, point.y - points[index - 1].y) : 0);
-  const total = lengths.reduce((sum, length) => sum + length, 0) || 1;
-  const whole = 500 + duration + 500;
-  let travelled = 0;
-  const travelFrames: Keyframe[] = points.map((point, index) => {
-    travelled += lengths[index];
-    return { transform: pose(point), opacity: 1, offset: (500 + duration * travelled / total) / whole };
-  });
-  if (job.kind === 'accent') travelFrames.push({ transform: pose(last), opacity: 1, offset: (500 + duration) / whole });
-  cursor.classList.toggle('labels-left', rect.left + first.x > innerWidth - 180);
-  cursor.classList.toggle('worker-right-edge', job.actor === 3);
-  cursor.classList.toggle('bubble-below', rect.top + first.y < 140);
-  animate(cursor, [
-    ...flight.slice(0, -1).map(f => ({ transform: pose(f.point), opacity: f.opacity, offset: f.time / whole })),
-    ...travelFrames,
-    { transform: pose(last), opacity: 1, offset: (500 + duration + 120) / whole, easing: 'cubic-bezier(.3,0,.4,1)' },
-    { transform: pose({ x: last.x + (job.actor % 2 ? 12 : -12), y: last.y - 18 }), opacity: 0, offset: 1 },
-  ], { duration: whole, delay: start - 500, easing: 'linear' });
+  const actor = reach.indexOf(Math.min(...reach));
+  if (reach[actor] < 42) poke(actor);
+}
 
-  // Keep the actual brush tip on the reveal path. The tool itself settles onto
-  // the surface, while the label trails a little as its worker arrives.
-  const pointer = cursor.querySelector('.cursor-pointer');
-  if (pointer) animate(pointer, [
-    { transform: 'rotate(-13deg) scale(.78)' },
-    { transform: 'rotate(4deg) scale(1.08)', offset: .62 },
-    { transform: 'rotate(0deg) scale(1)' },
-  ], { duration: 620, delay: start - 500, easing: 'cubic-bezier(.22, 1, .36, 1)' });
-  const tag = cursor.querySelector('.cursor-tag');
-  if (tag) animate(tag, [
-    { transform: 'translate(-5px, -4px) scale(.88)', opacity: 0 },
-    { transform: 'translate(1px, 1px) scale(1.03)', opacity: 1, offset: .7 },
-    { transform: 'none', opacity: 1 },
-  ], { duration: 420, delay: start - 320, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+function poke(actor: number) {
+  const cursor = scene.value?.querySelector(`[data-actor="${actor}"]`);
+  const play = (selector: string, frames: Keyframe[], duration: number) => {
+    const element = cursor?.querySelector(selector);
+    if (element) animations.add(element.animate(frames, { duration, easing: 'ease-out' }));
+  };
+  play('.cursor-poke', [
+    { transform: 'none' }, { transform: 'translateY(4px) scale(1.18, .8)', offset: .14 },
+    { transform: 'translateY(-26px) rotate(-16deg) scale(.94, 1.1)', offset: .42 },
+    { transform: 'translateY(-22px) rotate(14deg)', offset: .6 },
+    { transform: 'translateY(2px) scale(1.12, .88)', offset: .84 }, { transform: 'none' },
+  ], 620);
+  play('.cursor-ouch', [
+    { opacity: 0, transform: 'translateY(6px) scale(.8)' }, { opacity: 1, transform: 'none', offset: .16 },
+    { opacity: 1, transform: 'none', offset: .8 }, { opacity: 0, transform: 'translateY(-4px)' },
+  ], 1100);
+}
 
-  if (job.kind === 'accent') {
-    // Carry a color chip to the existing control, then press a transparent
-    // outline into place so the real label stays legible throughout.
-    const swatch = cursor.querySelector('.cursor-swatch');
-    if (swatch) animate(swatch, [
-      { opacity: 0, transform: 'rotate(-20deg) scale(.6)' },
-      { opacity: 1, transform: 'rotate(-10deg) scale(1)', offset: .35 },
-      { opacity: 1, transform: 'translate(7px, 7px) rotate(0) scale(.84)', offset: .8 },
-      { opacity: 0, transform: 'translate(12px, 12px) scale(.4)' },
-    ], { duration: 680, delay: start - 500 });
-    animate(layer, [
-      { transform: 'scale(.86)', opacity: 0 },
-      { transform: 'scale(1.04)', opacity: 1, offset: .38 },
-      { transform: 'scale(.99)', opacity: 1, offset: .7 },
-      { transform: 'scale(1)', opacity: .8 },
-    ], { duration, delay: start, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'forwards' });
-    if (pointer) animate(pointer, [
-      { transform: 'scale(1)' }, { transform: 'scale(.86)', offset: .32 },
-      { transform: 'rotate(-6deg) scale(1.08)', offset: .65 }, { transform: 'none' },
-    ], { duration: 360, delay: start, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'none' });
-  } else {
-    const stroke = layer.querySelector('.paint-stroke');
-    if (stroke) animate(stroke, [{ strokeDashoffset: '1' }, { strokeDashoffset: '0' }], { duration, delay: start, easing: 'linear', fill: 'forwards' });
-    const tool = cursor.querySelector('.cursor-tool');
-    if (tool) animate(tool, [
-      { opacity: 0, scale: '.65' }, { opacity: 1, scale: '1.12', offset: .05 },
-      { opacity: 1, scale: '1', offset: .1 }, { opacity: 1, offset: .9 }, { opacity: 0, scale: '.8' },
-    ], { duration: duration + 200, delay: start - 100 });
+function animateCoat(root: HTMLElement, coat: Coat, index: number, revealing: boolean) {
+  const { wipe } = coat, from = wipe.start, duration = wipe.end - wipe.start;
+  const window = sample(wipe.start, wipe.end, time => ({ transform: wipeTransforms(wipe.axis, wipe.front(time)).window }));
+  const content = sample(wipe.start, wipe.end, time => ({ transform: wipeTransforms(wipe.axis, wipe.front(time)).content }));
+  if (revealing) {
+    animate(document.documentElement, window, { duration, delay: from, pseudoElement: `::view-transition-image-pair(mason-${coat.id})` });
+    animate(document.documentElement, content, { duration, delay: from, pseudoElement: `::view-transition-new(mason-${coat.id})` });
   }
-  // A small completion glint anchors each job to its actual surface. Bounded
-  // transform/opacity animations add contact without another canvas or RAF.
-  cursor.parentElement?.querySelectorAll<HTMLElement>(`[data-spark-actor="${job.actor}"] .cursor-spark`).forEach((spark, index) => {
-    const angle = (-145 + index * 95) * Math.PI / 180;
-    const distance = job.kind === 'accent' ? 29 : 21;
-    const x = Math.cos(angle) * distance, y = Math.sin(angle) * distance;
+  const layer = root.querySelector(`[data-coat="${index}"]`);
+  animate(layer?.querySelector('.wet'), window, { duration, delay: from });
+  animate(layer?.querySelector('.wet-content'), content, { duration, delay: from });
+  animate(layer, [{ opacity: 1 }, { opacity: 0 }], { duration: 480, delay: wipe.end - 60, easing: 'ease-out' });
+
+  const tool = root.querySelector(`[data-tool="${index}"]`);
+  animate(tool, sample(wipe.start, wipe.end, time => {
+    const point = onFront(wipe, time, 0);
+    return { transform: `translate3d(${point.x.toFixed(2)}px, ${point.y.toFixed(2)}px, 0) rotate(${wipe.front(time).tilt.toFixed(3)}deg)` };
+  }), { duration, delay: from });
+  const lift = wipe.axis === 'y' ? 'translateY(-34px)' : 'translateX(-34px)';
+  animate(tool?.firstElementChild, [
+    { opacity: 0, transform: `${lift} scale(.7)`, easing: 'cubic-bezier(.2, .9, .3, 1.25)' },
+    { opacity: 1, transform: 'none', offset: 300 / (duration + 520) },
+    { opacity: 1, transform: 'none', offset: 1 - 180 / (duration + 520), easing: 'ease-in' },
+    { opacity: 0, transform: `${lift} scale(.86)` },
+  ], { duration: duration + 520, delay: from - 320 });
+  // The paste ahead of the blade churns sideways and is used up on the way.
+  animate(tool?.querySelector('.paste-wave'), [{ transform: 'translateX(-112px)' }, { transform: 'translateX(0)' }], { duration, delay: from });
+  animate(tool?.querySelector('.paste'), [
+    { transform: 'scaleY(.2)' }, { transform: 'scaleY(1)', offset: .14 }, { transform: 'scaleY(.9)', offset: .55 }, { transform: 'scaleY(.25)' },
+  ], { duration, delay: from });
+  // Stripes sliding across a clipped tube read as a turning roller.
+  animate(tool?.querySelector('.roller-nap'), [{ transform: 'translateY(-60%)' }, { transform: 'translateY(0)' }], { duration, delay: from });
+}
+
+function animateStamp(root: HTMLElement, index: number, revealing: boolean) {
+  const at = STAMPS[index];
+  if (revealing) {
+    const name = `mason-chip-${index}`;
+    animate(document.documentElement, [
+      { transform: 'none' }, { transform: 'scale(.9, .8)', offset: .16 }, { transform: 'scale(1.09, 1.12)', offset: .46 },
+      { transform: 'scale(.98)', offset: .74 }, { transform: 'none' },
+    ], { duration: 460, delay: at, pseudoElement: `::view-transition-image-pair(${name})` });
+    animate(document.documentElement, [{ opacity: 1 }, { opacity: 0 }], { duration: 90, delay: at + 40, pseudoElement: `::view-transition-old(${name})` });
+    animate(document.documentElement, [{ opacity: 0 }, { opacity: 1 }], { duration: 60, delay: at + 30, pseudoElement: `::view-transition-new(${name})` });
+  }
+  const layer = root.querySelector(`[data-stamp="${index}"]`);
+  animate(layer?.querySelector('.stamp-ring'), [
+    { opacity: 0, transform: 'scale(.9)' }, { opacity: .9, transform: 'scale(1)', offset: .12 }, { opacity: 0, transform: 'scale(1.28, 1.7)' },
+  ], { duration: 560, delay: at + 50, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+  layer?.querySelectorAll('.stamp-spark').forEach((spark, i, all) => {
+    const angle = (i / all.length) * Math.PI * 2 + .3, x = Math.cos(angle) * (stamps.value[index].rect.width / 2 + 16), y = Math.sin(angle) * 34;
     animate(spark, [
-      { transform: 'translate(0, 0) scale(.2)', opacity: 0 },
-      { transform: `translate(${x * .45}px, ${y * .45}px) scale(1.15)`, opacity: 1, offset: .24 },
-      { transform: `translate(${x}px, ${y}px) scale(.55)`, opacity: 0 },
-    ], { duration: 460, delay: start + duration + 20 + index * 35, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+      { opacity: 0, transform: `translate(${x * .5}px, ${y * .4}px) scale(.3)` },
+      { opacity: 1, transform: `translate(${x * .92}px, ${y * .9}px) scale(1.2)`, offset: .3 },
+      { opacity: 0, transform: `translate(${x * 1.12}px, ${y * 1.2}px) scale(.3)` },
+    ], { duration: 520, delay: at + 60 + i * 12, easing: 'ease-out' });
   });
-  // Lift the temporary tint once that surface is finished. The new skin
-  // underneath stays visible; outlines wait for the preview fill to finish.
-  animate(layer, [{ opacity: job.kind === 'accent' ? .8 : 1 }, { opacity: 0 }], {
-    duration: 360, delay: start + duration + (job.kind === 'edge' ? 500 : 100), fill: 'forwards',
+}
+
+function animateActor(cursor: Element, actor: number) {
+  const { launch, at } = tracks[actor];
+  const duration = SCENE_MS - launch;
+  animate(cursor, sample(launch, SCENE_MS, time => {
+    const { x, y } = at(time);
+    return { transform: `translate3d(${(x - 4).toFixed(2)}px, ${(y - 3).toFixed(2)}px, 0)` };
+  }), { duration, delay: launch });
+  animate(cursor.querySelector('.cursor-pose'), sample(launch, SCENE_MS, time => {
+    // Lean into the motion and stretch with speed, like a hand-drawn arrow.
+    const before = at(Math.max(launch, time - 24)), after = at(Math.min(SCENE_MS, time + 24));
+    const vx = (after.x - before.x) / 48, vy = (after.y - before.y) / 48;
+    const lean = Math.max(-18, Math.min(18, vx * 9)), stretch = Math.min(.12, Math.abs(vy) * .07);
+    const appear = overshoot(clamp01((time - launch) / 320));
+    return { transform: `rotate(${lean.toFixed(2)}deg) scale(${(appear * (1 - stretch)).toFixed(3)}, ${(appear * (1 + stretch)).toFixed(3)})`,
+      opacity: clamp01((time - launch) / 110) };
+  }), { duration, delay: launch });
+  animate(cursor.querySelector('.cursor-tag'), [
+    { opacity: 0, transform: 'translate(-6px, -4px) scale(.8)' }, { opacity: 1, transform: 'none' },
+  ], { duration: 320, delay: launch + 260, easing: 'cubic-bezier(.22, 1.4, .36, 1)' });
+  for (const [i, blink] of [900 + actor * 230, 2500 + actor * 170, 4180 + actor * 40].entries()) {
+    // Only the last blink holds its fill, so earlier ones cannot override it.
+    animate(cursor.querySelector('.crew-eyes'), [{ transform: 'none' }, { transform: 'scaleY(.12)', offset: .5 }, { transform: 'none' }],
+      { duration: 150, delay: launch + blink > SCENE_MS ? SCENE_MS - 200 : blink, fill: i === 2 ? 'forwards' : 'none' });
+  }
+  const line = lines[actor];
+  if (line) animate(cursor.querySelector('.cursor-line'), [
+    { opacity: 0, transform: 'translateY(6px) scale(.9)' }, { opacity: 1, transform: 'none', offset: .14 },
+    { opacity: 1, transform: 'none', offset: .84 }, { opacity: 0, transform: 'translateY(-4px)' },
+  ], { duration: 1250, delay: line.at });
+}
+
+function animateParticles() {
+  const root = ambience.value, wipe = coats.value.find(coat => coat.id === 'stage')?.wipe;
+  if (!root) return;
+  const stage = stageRect.value;
+  root.querySelectorAll('.wake').forEach((piece, i) => {
+    if (!wipe) return;
+    // Released where the blade has just been, spread along its whole length.
+    const at = wipe.start + 260 + (wipe.end - wipe.start - 420) * i / WAKE;
+    const start = onFront(wipe, at, (scatter(i, 1) - .5) * stage.width * .86, -26);
+    const rise = 70 + scatter(i, 2) * 110, drift = (scatter(i, 3) - .5) * 90, size = .6 + scatter(i, 4) * .8;
+    animate(piece, sample(0, 1100, time => {
+      const u = time / 1100, sway = Math.sin(u * 7 + i) * 9;
+      return { opacity: Math.min(1, u * 8) * Math.min(1, (1 - u) * 2.4),
+        transform: `translate3d(${(start.x + drift * u + sway).toFixed(1)}px, ${(start.y - rise * (1 - (1 - u) ** 2)).toFixed(1)}px, 0) rotate(${(u * 240 * (i % 2 ? 1 : -1)).toFixed(0)}deg) scale(${size.toFixed(2)})` };
+    }, 70), { duration: 1100, delay: at, pool: ambient });
   });
-  const bubble = cursor.querySelector('.cursor-bubble');
-  if (bubble) animate(bubble, [
-    { opacity: 0, transform: 'translateY(4px) scale(.96)' },
-    { opacity: 1, transform: 'none', offset: .16 },
-    { opacity: 1, offset: .75 }, { opacity: 0, transform: 'translateY(-3px)' },
-  ], { duration: 1100, delay: start + 100 });
+  // The last burst outlives the scene and keeps drifting down behind the card.
+  const cx = stage.left + stage.width / 2, cy = stage.top + stage.height * .52;
+  root.querySelectorAll('.burst').forEach((piece, i) => {
+    const angle = -Math.PI / 2 + (scatter(i, 5) - .5) * 2.7, speed = 190 + scatter(i, 6) * 330;
+    const vx = Math.cos(angle) * speed * 1.35, vy = Math.sin(angle) * speed, size = .7 + scatter(i, 7) * .9;
+    animate(piece, sample(0, 3000, time => {
+      const s = time / 1000, settle = 1 - Math.exp(-s * 2.1);
+      return { opacity: Math.min(1, s * 12) * clamp01((3 - s) * 1.4),
+        transform: `translate3d(${(cx + vx * settle + Math.sin(s * 3 + i) * 16 * s).toFixed(1)}px, ${(cy + vy * settle + 74 * s * s * .6 + 40 * s).toFixed(1)}px, 0) rotate(${(s * (110 + i * 9) * (i % 2 ? 1 : -1)).toFixed(0)}deg) scale(${size.toFixed(2)})` };
+    }, 90), { duration: 3000, delay: 4560 + (i % 6) * 26, pool: ambient });
+  });
+}
+
+function captureStyles(): string {
+  const rules = coats.value.map(({ id, wipe, element }) => {
+    const { left, top, width, height } = element.getBoundingClientRect(), { rect } = wipe;
+    const boxes = wipeBoxes(wipe, { left, top, width, height });
+    const inset = [rect.top - top, left + width - rect.left - rect.width, top + height - rect.top - rect.height, rect.left - left];
+    const start = wipeTransforms(wipe.axis, wipe.front(wipe.start));
+    return `html::view-transition-group(mason-${id}) { clip-path: inset(${inset.map(v => `${Math.max(0, v)}px`).join(' ')}); }
+html::view-transition-image-pair(mason-${id}) { inset: auto; overflow: clip; ${boxes.window} transform: ${start.window}; }
+html::view-transition-new(mason-${id}) { inset: auto; ${boxes.content} transform: ${start.content}; }`;
+  });
+  return rules.join('\n');
 }
 
 async function prepareReveal() {
   if (disposed || openingResult || phase.value !== 'painting') return false;
   if (typeof document.startViewTransition !== 'function') return false;
-  // Browser snapshots preserve every old pixel, including WebGL, gradients,
-  // shadows and pseudo-elements. The live new view is exposed only where a
-  // worker has painted; a selected list of frozen control colors cannot do it.
-  document.documentElement.classList.add('skin-renovating');
-  clipStyle = document.createElement('style');
-  clipStyle.textContent = "html::view-transition-new(mason-workspace) { clip-path: path('M0 0Z'); }";
-  document.head.append(clipStyle);
+  // One snapshot keeps every old pixel, including WebGL. The new panels stay
+  // live above it, each inside a window that only the compositor moves.
+  const root = document.documentElement;
+  root.classList.add('skin-renovating', 'skin-capturing');
+  stageStyle = document.createElement('style');
+  stageStyle.textContent = captureStyles();
+  document.head.append(stageStyle);
+  stamps.value.forEach(({ element }, index) => { element.style.viewTransitionName = `mason-chip-${index}`; namedChips.push(element); });
   try {
     const current = document.startViewTransition(async () => {
       if (disposed || openingResult) return;
+      root.classList.remove('skin-capturing');
       ui.previewCelebrationSkin();
       await nextTick();
     });
@@ -321,21 +386,12 @@ async function prepareReveal() {
     if (disposed || openingResult || phase.value !== 'painting') return false;
     transition?.skipTransition();
     transition = null;
-    clipStyle?.remove();
-    clipStyle = null;
-    document.documentElement.classList.remove('skin-renovating');
+    releaseCapture();
     // Older WebViews finish the makeover together instead of changing all
     // unpainted controls at the start of the scene.
     if (!disposed && !openingResult) ui.setSkin(ui.skinBeforeCelebration);
     return false;
   }
-}
-
-function updateReveal() {
-  if (!clipStyle?.sheet || !sceneClock || disposed || openingResult) return;
-  const rule = clipStyle.sheet.cssRules[0] as CSSStyleRule;
-  rule.style.clipPath = celebrationClipPath(jobs.value, Number(sceneClock.currentTime ?? 0), { width: innerWidth, height: innerHeight });
-  revealFrame = requestAnimationFrame(updateReveal);
 }
 
 async function openResult() {
@@ -405,52 +461,56 @@ onMounted(async () => {
   }
 
   // Always reach the result even if a browser capture fails to become ready.
-  later(() => void showResult(), 6500);
-  buildJobs();
+  later(() => void showResult(), SCENE_MS + 1800);
+  plan();
   await nextTick();
   if (disposed || openingResult || phase.value !== 'painting') return;
   window.addEventListener('resize', onLayoutChange);
+  window.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('scroll', onLayoutChange, true);
   document.addEventListener('visibilitychange', onVisibilityChange);
   const revealing = await prepareReveal();
   if (disposed || openingResult || phase.value !== 'painting') return;
+  // Capturing pauses rendering for a moment; nothing moves until it is over.
   sceneStartedAt = Number(document.timeline.currentTime ?? performance.now());
+  ui.skinCelebrationPlaying = true;
+  coats.value.forEach((coat, index) => animateCoat(root, coat, index, revealing));
+  stamps.value.forEach((_, index) => animateStamp(root, index, revealing));
+  root.querySelectorAll('.soda-cursor').forEach((cursor, actor) => animateActor(cursor, actor));
+  animateParticles();
   if (revealing) {
-    sceneClock = animate(document.documentElement, [{ opacity: 1 }, { opacity: 1 }], {
-      duration: 6000, pseudoElement: '::view-transition-old(mason-workspace)', easing: 'linear',
-    });
-    updateReveal();
+    // The sidebar handle floats above the board; repaint it as the blade passes.
+    if (document.querySelector('.sidebar-toggle')) {
+      animate(document.documentElement, [{ opacity: 1 }, { opacity: 0 }], { duration: 160, delay: 2200, pseudoElement: '::view-transition-old(mason-toggle)' });
+      animate(document.documentElement, [{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: 2200, pseudoElement: '::view-transition-new(mason-toggle)' });
+    }
+    // Slivers between panels, follow at the end.
+    animate(document.documentElement, [{ opacity: 1 }, { opacity: 0 }], { duration: 300, delay: 3700, pseudoElement: '::view-transition-group(mason-before)' });
   }
-  root.querySelectorAll<HTMLElement>('.soda-cursor').forEach((cursor, index) => {
-    const layer = root.querySelector<HTMLElement>(`[data-paint-layer="${index}"]`);
-    if (layer) decorate(cursor, layer, jobs.value[index]);
+  const caption = root.querySelector('.painting-caption');
+  animate(caption, [
+    { opacity: 0, transform: 'translateY(14px) scale(.94)', easing: 'cubic-bezier(.22, 1, .36, 1)' }, { opacity: 1, transform: 'none', offset: .07 },
+    { opacity: 1, transform: 'none', offset: .95, easing: 'ease-in' }, { opacity: 0, transform: 'translateY(-6px) scale(.97)' },
+  ], { duration: SCENE_MS - 150, delay: 150 });
+  caption?.querySelectorAll('.caption-step').forEach((step, index) => {
+    const { from, to } = steps[index], duration = to - from + 240;
+    animate(step, [
+      { opacity: 0, transform: 'translateY(100%)', easing: 'cubic-bezier(.22, 1, .36, 1)' }, { opacity: 1, transform: 'none', offset: 240 / duration },
+      { opacity: 1, transform: 'none', offset: 1 - 240 / duration, easing: 'ease-in' }, { opacity: index === 2 ? 1 : 0, transform: index === 2 ? 'none' : 'translateY(-100%)' },
+    ], { duration, delay: from });
   });
-  const caption = root.parentElement?.querySelector('.painting-caption');
-  if (caption) {
-    animate(caption, [
-      { opacity: 0, transform: 'translateY(10px) scale(.96)' },
-      { opacity: 1, transform: 'none', offset: .09 },
-      { opacity: 1, transform: 'none', offset: .94 },
-      { opacity: 0, transform: 'translateY(-4px) scale(.98)' },
-    ], { duration: 4900, easing: 'linear', fill: 'forwards' });
-    const progress = caption.querySelector('.painting-progress-fill');
-    if (progress) animate(progress, [
-      { transform: 'scaleX(0)' }, { transform: 'scaleX(.12)', offset: .15 },
-      { transform: 'scaleX(.78)', offset: .72 }, { transform: 'scaleX(1)' },
-    ], { duration: 4800, easing: 'linear', fill: 'forwards' });
-    const sparkle = caption.querySelector('.painting-caption-icon');
-    if (sparkle) animate(sparkle, [
-      { transform: 'rotate(0deg) scale(.92)' },
-      { transform: 'rotate(90deg) scale(1.1)', offset: .48 },
-      { transform: 'rotate(180deg) scale(.92)' },
-    ], { duration: 2100, iterations: 2, easing: 'ease-in-out' });
-  }
-  later(() => void showResult(), 4950);
+  caption?.querySelectorAll('.caption-dot i').forEach((dot, index) => {
+    const { from, to } = steps[index];
+    animate(dot, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { duration: to - from, delay: from });
+  });
+  later(() => void showResult(), SCENE_MS);
 });
 
 onBeforeUnmount(() => {
   disposed = true;
   stopScene();
+  ambient.forEach(animation => animation.cancel());
+  ui.skinCelebrationPlaying = false;
   document.removeEventListener('keydown', onKeydown, true);
   resultCard.value?.close();
   // Also release the store lock if the owning app is unexpectedly unmounted.
@@ -461,31 +521,49 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <div class="skin-celebration" :style="celebrationStyle" :data-target-skin="targetSkin">
-      <div v-if="phase === 'painting'" ref="scene" class="skin-painting" aria-hidden="true">
-        <div v-for="(job, index) in jobs" :key="`layer-${job.actor}`" :data-paint-layer="index" class="paint-layer" :class="`paint-${job.kind}`" :style="jobStyle(job)">
-          <svg v-if="job.kind !== 'accent'" :viewBox="`0 0 ${job.rect.width} ${job.rect.height}`" preserveAspectRatio="none">
-            <path class="paint-stroke" :d="pathOf(job)" pathLength="1" :stroke-width="job.width" />
-          </svg>
-          <span v-else class="fitted-accent" />
+      <div v-if="phase === 'painting'" ref="scene" class="skin-painting">
+        <div v-for="(coat, index) in coats" :key="`coat-${coat.id}`" :data-coat="index" class="coat" :style="{ ...boxStyle(coat.wipe.rect), '--paint': coat.color }" aria-hidden="true">
+          <div class="wet" :class="`wet-${coat.wipe.axis}`" :style="{ '--wet': `${WET}px` }">
+            <svg class="wet-content" :width="coat.wipe.rect.width" :height="coat.wipe.rect.height">
+              <defs><pattern :id="`pads-${coat.id}`" width="132" height="96" patternUnits="userSpaceOnUse">
+                <g fill="var(--paint)"><rect v-for="n in 5" :key="n" :x="6 + n * 11" y="14" width="6" height="16" rx="2" /><rect v-for="n in 5" :key="`b${n}`" :x="6 + n * 11" y="44" width="6" height="16" rx="2" />
+                  <rect x="92" y="18" width="14" height="10" rx="3" /><rect x="112" y="18" width="14" height="10" rx="3" /><circle cx="99" cy="52" r="5" /><circle cx="116" cy="52" r="5" /><circle cx="99" cy="70" r="5" /><circle cx="116" cy="70" r="5" /></g>
+              </pattern></defs>
+              <rect width="100%" height="100%" fill="var(--paint)" opacity=".2" />
+              <rect v-if="coat.id === 'stage'" width="100%" height="100%" :fill="`url(#pads-${coat.id})`" opacity=".5" />
+            </svg>
+          </div>
         </div>
-        <div v-for="job in jobs" :key="`glints-${job.actor}`" class="job-glints" :data-spark-actor="job.actor" :style="glintStyle(job)">
-          <i v-for="spark in 3" :key="spark" class="cursor-spark" />
+        <div v-for="(coat, index) in coats" :key="`tool-${coat.id}`" :data-tool="index" class="tool" :style="{ '--paint': coat.color, '--tool-length': `${coat.wipe.axis === 'x' ? coat.wipe.rect.height : coat.wipe.rect.width}px` }" aria-hidden="true">
+          <div class="tool-body" :class="`tool-${coat.tool}`">
+            <template v-if="coat.tool === 'brush'"><i class="brush-bristles" /><i class="brush-ferrule" /></template>
+            <template v-else-if="coat.tool === 'roller'"><i class="roller-frame" /><span class="roller-tube"><i class="roller-nap" /></span></template>
+            <template v-else>
+              <span class="paste"><svg class="paste-wave" height="26" aria-hidden="true"><defs><pattern id="paste-wave" width="56" height="26" patternUnits="userSpaceOnUse"><path d="M0 0h56v9c-5 0-7 9-14 9s-8-6-14-6-7 11-14 11S5 9 0 9Z" fill="var(--paint)" /></pattern></defs>
+                <rect width="100%" height="26" fill="url(#paste-wave)" /></svg></span>
+              <i class="squeegee-lip" /><i class="squeegee-bar" /><i class="squeegee-grip" /><i class="squeegee-grip is-right" />
+            </template>
+          </div>
         </div>
-        <div v-for="job in jobs" :key="job.actor" class="soda-cursor" :class="`worker-${job.kind}`" :style="{ '--cursor-color': actors[job.actor].color, '--cursor-ink': actors[job.actor].ink, '--cursor-outline': actors[job.actor].outline }">
-          <span v-if="job.kind === 'accent'" class="cursor-swatch"><i /><i /></span>
-          <span v-else class="cursor-tool"><i /></span>
-          <svg class="cursor-pointer" viewBox="0 0 32 40" fill="none">
-            <path d="M4 3.5v27c0 1.5 1.7 2.3 2.8 1.3l6.5-6 4.3 9.4c.5 1.1 1.7 1.5 2.8 1l3.2-1.5c1.1-.5 1.5-1.7 1-2.8l-4.2-9.1h8.1c1.6 0 2.3-1.9 1.1-2.9L6.8 2.2C5.7 1.3 4 2 4 3.5Z"
-              fill="var(--cursor-color)" stroke="var(--cursor-outline)" stroke-width="2.2" stroke-linejoin="round" />
-          </svg>
-          <span class="cursor-tag">{{ actors[job.actor].name }}</span>
-          <span v-if="job.actor === 0 || job.actor === 5" class="cursor-bubble">{{ t(job.actor === 0 ? 'skin.bubblePaint' : 'skin.bubbleDone') }}</span>
+        <div v-for="(stamp, index) in stamps" :key="`stamp-${index}`" :data-stamp="index" class="stamp" :style="{ ...boxStyle(stamp.rect), '--paint': stamp.color }" aria-hidden="true">
+          <i class="stamp-ring" /><i v-for="n in 8" :key="n" class="stamp-spark" />
+        </div>
+        <div v-for="(actor, index) in actors" :key="actor.name" :data-actor="index" class="soda-cursor" :style="{ '--cursor-color': actor.color, '--cursor-ink': actor.ink, '--cursor-outline': actor.outline }" aria-hidden="true">
+          <div class="cursor-pose"><div class="cursor-poke">
+            <CrewCursor class="cursor-pointer" :color="actor.color" :ink="actor.ink" :outline="actor.outline" />
+            <span class="cursor-tag">{{ actor.name }}</span>
+          </div></div>
+          <span v-if="lines[index]" class="cursor-bubble cursor-line" :class="{ 'is-below': index === 0 || index === 5 }">{{ t(lines[index]!.key) }}</span>
+          <span class="cursor-bubble cursor-ouch" :class="{ 'is-below': index === 0 || index > 3, 'is-left': index === 3 }">{{ t('skin.bubblePoke') }}</span>
+        </div>
+        <div class="painting-caption" role="status" :aria-label="t('skin.performing', { skin: t(`skin.${targetSkin}`) })" :style="{ left: `${stageRect.left + stageRect.width / 2}px` }">
+          <span class="caption-steps" aria-hidden="true"><span v-for="step in steps" :key="step.key" class="caption-step">{{ t(step.key, { skin: t(`skin.${targetSkin}`) }) }}</span></span>
+          <span class="caption-dots" aria-hidden="true"><span v-for="step in steps" :key="step.key" class="caption-dot"><i /></span></span>
         </div>
       </div>
-      <div v-if="phase === 'painting'" class="painting-caption" role="status">
-        <svg class="painting-caption-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m12 2 2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z" fill="currentColor" /></svg>
-        <span class="painting-caption-text">{{ t('skin.performing', { skin: t(`skin.${targetSkin}`) }) }}</span>
-        <span class="painting-progress" aria-hidden="true"><i class="painting-progress-fill" /></span>
+      <div ref="ambience" class="skin-ambience" aria-hidden="true">
+        <i v-for="n in WAKE" :key="`w${n}`" class="particle wake" :class="particleKind(n)" :style="{ '--particle': particleColor(n) }" />
+        <i v-for="n in BURST" :key="`b${n}`" class="particle burst" :class="particleKind(n)" :style="{ '--particle': particleColor(n) }" />
       </div>
       <button v-if="phase === 'painting'" class="skin-skip" type="button" @click="showResult">{{ t('skin.skip') }}<kbd>Esc</kbd></button>
 
@@ -503,10 +581,8 @@ onBeforeUnmount(() => {
           </svg>
         </div>
         <div v-else class="returning-art" aria-hidden="true">
-          <svg v-for="n in 3" :key="n" class="returning-cursor" viewBox="0 0 32 40" fill="none">
-            <path d="M4 3.5v27c0 1.5 1.7 2.3 2.8 1.3l6.5-6 4.3 9.4c.5 1.1 1.7 1.5 2.8 1l3.2-1.5c1.1-.5 1.5-1.7 1-2.8l-4.2-9.1h8.1c1.6 0 2.3-1.9 1.1-2.9L6.8 2.2C5.7 1.3 4 2 4 3.5Z"
-              fill="currentColor" stroke="var(--surface-raised)" stroke-width="2" stroke-linejoin="round" />
-          </svg>
+          <CrewCursor v-for="(actor, index) in actors" :key="actor.name" class="returning-cursor" :style="{ '--i': index }"
+            :color="actor.color" :ink="actor.ink" :outline="actor.outline" />
         </div>
         <span v-if="!ui.skinCelebrationWasUnlocked" class="unlock-eyebrow">NEW SKIN</span>
         <h2 id="skin-result-title">{{ t(ui.skinCelebrationWasUnlocked ? 'skin.returningTitle' : 'skin.unlockedTitle') }}</h2>
@@ -522,38 +598,63 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .skin-celebration { position: fixed; inset: 0; z-index: 4200; pointer-events: none; }
-.skin-painting { position: absolute; inset: 0; overflow: hidden; }
-.paint-layer { position: absolute; overflow: hidden; border-radius: 14px; transform-origin: center; }
-.paint-layer svg { display: block; width: 100%; height: 100%; overflow: hidden; }
-.paint-stroke { fill: none; stroke: var(--paint-color); stroke-opacity: .11; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 1; stroke-dashoffset: 1; }
-.paint-edge { border-radius: 22px; }
-.paint-edge .paint-stroke { stroke-opacity: .75; }
-.paint-accent { border-radius: var(--radius-control, 12px); opacity: 0; overflow: visible; }
-.fitted-accent { display: block; box-sizing: border-box; width: 100%; height: 100%; border-radius: inherit; border: 1.5px solid var(--paint-color); background: color-mix(in srgb, var(--paint-color) 4%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--paint-color) 10%, transparent); }
-.job-glints { position: absolute; width: 0; height: 0; pointer-events: none; }
-.cursor-spark { position: absolute; left: -4px; top: -4px; width: 8px; height: 8px; background: var(--cursor-color); opacity: 0; clip-path: polygon(50% 0, 62% 36%, 100% 50%, 62% 64%, 50% 100%, 38% 64%, 0 50%, 38% 36%); }
-.cursor-spark:nth-child(2) { width: 5px; height: 5px; border-radius: 50%; clip-path: none; }
-.soda-cursor { position: absolute; left: 0; top: 0; width: 34px; height: 42px; opacity: 0; will-change: transform, opacity; }
-.cursor-pointer { display: block; width: 30px; height: 38px; transform: scale(1); transform-origin: 4px 3px; }
-.cursor-tool { position: absolute; left: -17px; top: -13px; width: 38px; height: 13px; border-radius: 5px; background: var(--cursor-color); border: 2px solid var(--surface-raised); opacity: 0; box-shadow: 0 1px 0 var(--cursor-outline); transform-origin: 20px 16px; }
-.cursor-tool::before { content: ''; position: absolute; inset: 2px 3px auto; height: 2px; border-radius: 2px; background: rgb(255 255 255 / 40%); }
-.cursor-tool i { position: absolute; left: 17px; top: 11px; width: 9px; height: 10px; border-right: 2px solid var(--cursor-outline); border-bottom: 2px solid var(--cursor-outline); border-radius: 0 0 4px; }
-.worker-edge .cursor-tool { left: -4px; top: -5px; width: 15px; height: 15px; border-radius: 5px; transform: rotate(45deg); }
-.worker-edge .cursor-tool i { display: none; }
-.worker-right-edge .cursor-pointer { scale: -1 1; }
-.worker-right-edge .cursor-tag { left: auto; right: 10px; border-radius: 12px 5px 12px 12px; }
-.cursor-swatch { position: absolute; left: -24px; top: -24px; display: flex; align-items: center; justify-content: center; gap: 4px; width: 35px; height: 28px; border-radius: 9px; border: 2px solid var(--surface-raised); background: var(--cursor-color); transform: rotate(-14deg); opacity: 0; }
-.cursor-swatch i { width: 4px; height: 4px; border-radius: 50%; background: #fff; }
-.cursor-tag { position: absolute; top: 30px; left: 25px; padding: 4px 9px; border: 1px solid color-mix(in srgb, var(--cursor-outline) 45%, transparent); border-radius: 5px 12px 12px; background: var(--cursor-color); color: var(--cursor-ink); font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: .01em; white-space: nowrap; transform-origin: top left; }
-.cursor-bubble { position: absolute; left: 17px; bottom: 54px; width: max-content; max-width: 210px; padding: 9px 13px; border-radius: 16px 16px 16px 4px; background: var(--surface-raised); color: var(--text-default); border: 1px solid var(--border-neutral-l2); box-shadow: 0 3px 12px rgb(20 20 30 / 5%); font-size: 12px; line-height: 20px; opacity: 0; }
-.labels-left .cursor-tag { left: auto; right: 10px; border-radius: 12px 5px 12px 12px; }
-.labels-left .cursor-bubble { left: auto; right: 10px; }
-.bubble-below .cursor-bubble { top: 56px; bottom: auto; border-radius: 4px 16px 16px; }
-.painting-caption { position: absolute; left: 50%; bottom: 36px; translate: -50% 0; display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 300px); padding: 12px 19px 14px; overflow: hidden; opacity: 0; border: 1px solid var(--border-neutral-l2); border-radius: 18px; background: var(--surface-raised); color: var(--text-default); box-shadow: 0 5px 20px rgb(20 20 30 / 6%); font-size: 12px; white-space: nowrap; }
-.painting-caption-icon { flex-shrink: 0; width: 18px; height: 18px; color: var(--celebration-color); }
-.painting-caption-text { overflow: hidden; text-overflow: ellipsis; }
-.painting-progress { position: absolute; bottom: 0; left: 0; right: 0; height: 3px; background: color-mix(in srgb, var(--celebration-color) 9%, transparent); }
-.painting-progress-fill { display: block; width: 100%; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--celebration-color) 65%, var(--celebration-accent)); transform: scaleX(0); transform-origin: left; }
+.skin-painting, .skin-ambience { position: absolute; inset: 0; overflow: hidden; }
+.skin-painting { pointer-events: auto; }
+.coat { position: absolute; overflow: clip; }
+/* A strip of fresh paint follows each tool and dries towards its far edge. The
+   pattern inside is counter-moved, so printed pads stay put while it passes. */
+.wet { position: absolute; overflow: clip; will-change: transform; }
+.wet-y { left: -120px; right: -120px; top: calc(var(--wet) * -1); height: var(--wet); transform-origin: 50% 100%; mask-image: linear-gradient(to top, #000, transparent); }
+.wet-x { top: 0; bottom: 0; left: calc(var(--wet) * -1); width: var(--wet); transform-origin: 100% 50%; mask-image: linear-gradient(to left, #000, transparent); }
+.wet-content { position: absolute; will-change: transform; }
+.wet-y .wet-content { left: 120px; top: var(--wet); transform-origin: 50% 0; }
+.wet-x .wet-content { left: var(--wet); top: 0; transform-origin: 0 50%; }
+
+.tool { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
+.tool-body { position: absolute; opacity: 0; }
+.tool-body i { position: absolute; display: block; }
+.tool-brush { left: -30px; top: calc(var(--tool-length) / -2 - 3px); width: 34px; height: calc(var(--tool-length) + 6px); }
+.brush-bristles { right: 0; top: 0; bottom: 0; width: 20px; border-radius: 4px 10px 10px 4px; background: repeating-linear-gradient(to bottom, var(--paint) 0 4px, color-mix(in srgb, var(--paint) 82%, #000) 4px 5px); }
+.brush-ferrule { left: 0; top: 3px; bottom: 3px; width: 15px; border-radius: 6px 2px 2px 6px; background: linear-gradient(to right, #F4F6F8, #B9C2CA); box-shadow: inset -2px 0 rgb(40 50 60 / 18%); }
+.tool-roller { left: calc(var(--tool-length) / -2); top: -30px; width: var(--tool-length); height: 34px; }
+.roller-tube { position: absolute; inset: 4px 10px 0; overflow: clip; border-radius: 9px; background: var(--paint); box-shadow: 0 6px 14px rgb(30 34 40 / 16%); }
+.roller-tube::after { content: ''; position: absolute; inset: 0; background: linear-gradient(to bottom, rgb(255 255 255 / 45%), transparent 42%, rgb(0 0 0 / 16%)); }
+.roller-tube .roller-nap { left: 0; right: 0; bottom: 0; height: 900px; background: repeating-linear-gradient(172deg, transparent 0 9px, rgb(255 255 255 / 28%) 9px 12px); will-change: transform; }
+.roller-frame { left: 2px; right: 2px; top: 13px; height: 12px; border-radius: 6px; background: #8D99A3; }
+.tool-squeegee { left: calc(var(--tool-length) / -2 - 8px); top: -36px; width: calc(var(--tool-length) + 16px); height: 58px; }
+.squeegee-bar { left: 0; right: 0; top: 0; height: 24px; border-radius: 8px; background: linear-gradient(to bottom, #F7F9FA, #C9D1D7 48%, #A9B4BC); box-shadow: 0 8px 20px rgb(30 34 40 / 18%), inset 0 -1px rgb(40 50 60 / 20%); }
+.squeegee-lip { left: 5px; right: 5px; top: 22px; height: 16px; border-radius: 0 0 4px 4px; background: linear-gradient(to bottom, color-mix(in srgb, var(--paint) 72%, #20242A), var(--paint)); }
+.squeegee-grip { left: 40px; top: -9px; width: 74px; height: 17px; border-radius: 9px 9px 4px 4px; background: var(--celebration-color); box-shadow: inset 0 3px rgb(255 255 255 / 28%); }
+.squeegee-grip.is-right { left: auto; right: 40px; background: var(--celebration-accent); }
+.paste { position: absolute; left: 0; right: 0; top: 33px; height: 26px; overflow: clip; transform-origin: 50% 0; }
+.paste-wave { position: absolute; left: 0; top: 0; width: calc(100% + 112px); will-change: transform; }
+
+.stamp { position: absolute; }
+.stamp-ring { position: absolute; inset: -3px; border: 2px solid var(--paint); border-radius: 999px; opacity: 0; }
+.stamp-spark { position: absolute; left: calc(50% - 4px); top: calc(50% - 4px); width: 8px; height: 8px; background: var(--paint); opacity: 0; clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%); }
+.stamp-spark:nth-child(odd) { width: 6px; height: 6px; border-radius: 50%; clip-path: none; }
+
+.particle { position: absolute; left: -7px; top: -7px; width: 14px; height: 14px; opacity: 0; }
+.particle.is-petal { background: color-mix(in srgb, var(--particle) 62%, #fff); border-radius: 90% 12% 90% 40%; }
+.particle.is-leaf { background: color-mix(in srgb, var(--particle) 82%, #fff); border-radius: 0 92% 0 92%; }
+.particle.is-bubble { border: 1.5px solid color-mix(in srgb, var(--particle) 70%, #fff); border-radius: 50%; background: radial-gradient(circle at 32% 30%, rgb(255 255 255 / 95%) 0 14%, color-mix(in srgb, var(--particle) 14%, transparent) 16%); }
+.particle.is-bead { width: 10px; height: 10px; border-radius: 50%; background: radial-gradient(circle at 34% 30%, #fff 0 12%, #C6D0D6 30%, #87939C); }
+
+.soda-cursor { position: absolute; left: 0; top: 0; width: 34px; height: 42px; will-change: transform; }
+.cursor-pose { opacity: 0; transform-origin: 14px 22px; will-change: transform; }
+.cursor-poke { transform-origin: 14px 34px; }
+.cursor-pointer { width: 34px; height: 43px; }
+.cursor-tag { position: absolute; top: 34px; left: 27px; padding: 3px 9px; border-radius: 5px 12px 12px; background: var(--cursor-color); color: var(--cursor-ink); font-size: 11px; font-weight: 600; line-height: 16px; white-space: nowrap; transform-origin: top left; }
+.cursor-bubble { position: absolute; left: 20px; bottom: 50px; width: max-content; max-width: 220px; padding: 8px 13px; border-radius: 16px 16px 16px 4px; background: var(--surface-raised); color: var(--text-default); border: 1px solid var(--border-neutral-l2); box-shadow: 0 4px 14px rgb(20 20 30 / 8%); font-size: 12px; line-height: 20px; opacity: 0; transform-origin: 0 100%; }
+.cursor-bubble.is-below { top: 62px; bottom: auto; border-radius: 4px 16px 16px; transform-origin: 0 0; }
+.cursor-bubble.is-left { left: auto; right: 14px; border-radius: 16px 16px 4px; }
+.painting-caption { position: absolute; bottom: 92px; translate: -50% 0; display: grid; justify-items: center; gap: 9px; padding: 11px 22px 12px; opacity: 0; border: 1px solid var(--border-neutral-l2); border-radius: 18px; background: var(--surface-raised); color: var(--text-default); box-shadow: 0 8px 26px rgb(20 20 30 / 9%); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.caption-steps { display: grid; justify-items: center; overflow: clip; }
+.caption-step { grid-area: 1 / 1; opacity: 0; }
+.caption-dots { display: flex; gap: 5px; }
+.caption-dot { width: 30px; height: 4px; overflow: clip; border-radius: 2px; background: color-mix(in srgb, var(--celebration-color) 18%, transparent); }
+.caption-dot i { display: block; height: 100%; border-radius: inherit; background: var(--celebration-color); transform: scaleX(0); transform-origin: left; }
+.caption-dot:last-child i { background: var(--celebration-accent); }
 .skin-skip { position: absolute; right: 24px; bottom: 32px; display: flex; align-items: center; gap: 12px; padding: 8px 12px; border: 1px solid var(--border-neutral-l2); border-radius: 999px; background: var(--surface-raised); color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; pointer-events: auto; }
 .skin-skip kbd { font: inherit; opacity: .6; }
 .skin-result { position: fixed; inset: 0; width: min(420px, calc(100vw - 40px)); max-height: calc(100vh - 40px); margin: auto; padding: 30px 36px 24px; overflow: auto; border: 1px solid var(--border-neutral-l2); border-radius: 30px; background: var(--surface-raised); color: var(--text-default); text-align: center; pointer-events: auto; }
@@ -562,17 +663,13 @@ onBeforeUnmount(() => {
 .skin-result[open] > :is(.unlock-eyebrow, h2, .unlocked-skin-name) { animation: skin-copy-enter 380ms 70ms cubic-bezier(.22, 1, .36, 1) both; }
 .skin-result[open] > p { animation: skin-copy-enter 380ms 120ms cubic-bezier(.22, 1, .36, 1) both; }
 .skin-result[open] > .skin-result-actions { animation: skin-copy-enter 380ms 170ms cubic-bezier(.22, 1, .36, 1) both; }
-.skin-result[open] .returning-cursor { animation: skin-cursor-settle 580ms 60ms cubic-bezier(.16, 1, .3, 1) both; }
-.skin-result[open] .returning-cursor:first-child { animation-delay: 120ms; }
-.skin-result[open] .returning-cursor:last-child { animation-delay: 180ms; }
+.skin-result[open] .returning-cursor { animation: skin-cursor-cheer 640ms calc(140ms + var(--i) * 60ms) cubic-bezier(.3, 0, .3, 1) both; }
 .skin-result[open] .art-orbit { animation: skin-orbit-settle 700ms 100ms cubic-bezier(.16, 1, .3, 1) both; }
 .skin-result[open] .orbit-two { animation-delay: 160ms; }
 .skin-result[open] .orbit-three { animation-delay: 220ms; }
 .skin-result.is-returning { width: min(360px, calc(100vw - 40px)); padding: 26px 30px 24px; }
-.returning-art { position: relative; width: 116px; height: 80px; margin: 0 auto 14px; }
-.returning-cursor { position: absolute; width: 38px; height: 48px; top: 17px; left: 38px; color: var(--celebration-color); transform: rotate(-8deg); }
-.returning-cursor:first-child { left: 5px; top: 26px; width: 29px; height: 37px; color: var(--celebration-accent); transform: rotate(-20deg); }
-.returning-cursor:last-child { left: 78px; top: 10px; width: 29px; height: 37px; color: var(--celebration-soft); transform: rotate(14deg); }
+.returning-art { display: flex; justify-content: center; gap: 8px; height: 62px; margin: 0 auto 12px; padding-top: 16px; }
+.returning-cursor { width: 32px; height: 40px; transform-origin: 50% 100%; }
 .skin-result::backdrop { background: rgb(28 27 31 / 24%); }
 .skin-result-backdrop { position: absolute; inset: 0; background: rgb(28 27 31 / 24%); pointer-events: auto; }
 .skin-result.is-fallback { z-index: 1; }
@@ -592,22 +689,30 @@ onBeforeUnmount(() => {
 @keyframes skin-card-enter { from { opacity: 0; transform: translateY(14px) scale(.96); } to { opacity: 1; transform: none; } }
 @keyframes skin-art-enter { from { opacity: 0; transform: translateY(8px) rotate(-7deg) scale(.86); } to { opacity: 1; transform: none; } }
 @keyframes skin-copy-enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@keyframes skin-cursor-settle { from { opacity: 0; translate: 0 8px; scale: .8; } to { opacity: 1; translate: 0 0; scale: 1; } }
+@keyframes skin-cursor-cheer { from { opacity: 0; transform: translateY(14px) scale(.7); } 30% { opacity: 1; transform: translateY(-15px) scale(.95, 1.08); } 58% { transform: translateY(0) scale(1.1, .88); } 78% { transform: translateY(-5px); } to { opacity: 1; transform: none; } }
 @keyframes skin-orbit-settle { from { translate: 0 5px; scale: .2; } to { translate: 0 0; scale: 1; } }
 @media (max-height: 680px) { .skin-result { padding-top: 22px; padding-bottom: 18px; }.skin-art { width: 130px; height: 118px; margin-bottom: 10px; }.skin-art svg { width: 100px; height: 100px; } }
 </style>
 
 <style>
-/* Capture the old workspace once; the crew stays live in a separate group. */
+/* The old workspace is captured once and stays still. Each new panel is live
+   above it, and only transforms move while the crew is at work. */
 html.skin-renovating { view-transition-name: none; }
-html.skin-renovating .app-shell { view-transition-name: mason-workspace; }
-html.skin-renovating .skin-celebration { view-transition-name: mason-crew; }
+html.skin-capturing .app-shell { view-transition-name: mason-before; }
+html.skin-renovating .sidebar-toggle { view-transition-name: mason-toggle; }
+html.skin-renovating:not(.skin-capturing) .app-header { view-transition-name: mason-header; }
+html.skin-renovating:not(.skin-capturing) .sidebar-shell { view-transition-name: mason-sidebar; }
+html.skin-renovating:not(.skin-capturing) .app-preview { view-transition-name: mason-stage; }
+html.skin-renovating:not(.skin-capturing) .skin-celebration { view-transition-name: mason-crew; }
 html.skin-renovating .app-shell * { transition: none !important; }
-html::view-transition { pointer-events: none; }
-html::view-transition-group(mason-workspace), html::view-transition-group(mason-crew) { animation: mason-reveal-hold 6s linear; }
-html::view-transition-group(mason-workspace) { z-index: 0; }
-html::view-transition-group(mason-crew) { z-index: 1; }
-html::view-transition-old(mason-workspace), html::view-transition-new(mason-workspace), html::view-transition-new(mason-crew) { animation: none; mix-blend-mode: normal; }
-html::view-transition-old(mason-crew) { display: none; }
-@keyframes mason-reveal-hold { from { opacity: 1; } to { opacity: 1; } }
+/* Snapshots cover the page: catch clicks here rather than in the UI below. */
+html.skin-renovating::view-transition { pointer-events: auto; }
+html.skin-renovating::view-transition-group(*) { animation: mason-reveal-hold 9s linear; }
+html.skin-renovating::view-transition-old(*), html.skin-renovating::view-transition-new(*) { animation: none; mix-blend-mode: normal; }
+html.skin-renovating::view-transition-group(mason-before) { z-index: 0; }
+html.skin-renovating::view-transition-group(mason-stage) { z-index: 1; }
+html.skin-renovating::view-transition-group(mason-toggle), html.skin-renovating::view-transition-group(mason-header), html.skin-renovating::view-transition-group(mason-sidebar) { z-index: 2; }
+html.skin-renovating::view-transition-group(mason-chip-0), html.skin-renovating::view-transition-group(mason-chip-1) { z-index: 3; }
+html.skin-renovating::view-transition-group(mason-crew) { z-index: 4; }
+@keyframes mason-reveal-hold { from { visibility: visible; } to { visibility: visible; } }
 </style>

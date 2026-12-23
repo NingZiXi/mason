@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import LogoHint from './LogoHint.vue';
+import { CLICKS_TO_UNLOCK } from '../lib/logo-hint';
 import { useUiStore } from '../stores/ui';
 import { vAppTooltip } from '../directives/app-tooltip';
 
+defineProps<{ quiet?: boolean }>();
 const { t } = useI18n();
 const ui = useUiStore();
 const symbol = ref<SVGGElement | null>(null);
@@ -24,7 +27,26 @@ let finishingPulse = false;
 
 function finishCharge() {
   finishingPulse = false;
-  if (ui.beginSkinCelebration()) burst();
+  charge.value = 0;
+  clicks.value = 0;
+  ui.beginSkinCelebration();
+}
+
+// Taking the page snapshot pauses rendering for a moment. Fire once the crew
+// is ready to leave, so the burst and the first cursors start together.
+watch(() => ui.skinCelebrationPlaying, playing => { if (playing) burst(); });
+
+/** How full the ring around the Logo is, from the fourth click to the tenth. */
+const charge = ref(0);
+const clicks = ref(0);
+let chargeTimer: ReturnType<typeof setTimeout> | null = null;
+function setCharge(count: number) {
+  clicks.value = count;
+  charge.value = Math.max(0, (count - 3) / (CLICKS_TO_UNLOCK - 3));
+  if (chargeTimer !== null) clearTimeout(chargeTimer);
+  chargeTimer = setTimeout(() => { chargeTimer = null; if (!finishingPulse) { charge.value = 0; clicks.value = 0; } }, 2400);
+  // Load the scene while it is still a secret, not on the click that opens it.
+  if (count === 4) void import('./SkinUnlockCelebration.vue').catch(() => {});
 }
 
 function stopBurst() {
@@ -113,26 +135,27 @@ function illuminate() {
   const now = performance.now();
   clickCount = now - lastClickAt > 2400 ? 1 : clickCount + 1;
   lastClickAt = now;
-  const charge = Math.max(0, (clickCount - 3) / 7);
-  const finale = clickCount === 10;
+  setCharge(clickCount);
+  const power = charge.value;
+  const finale = clickCount === CLICKS_TO_UNLOCK;
   if (finale) { finishingPulse = true; clickCount = 0; }
   if (typeof symbol.value.animate !== 'function') {
     if (finale) finishCharge();
     return;
   }
-  const pulseTime = finale ? 225 : 690 - 315 * charge;
+  const pulseTime = finale ? 225 : 690 - 315 * power;
 
   // Every click responds from the current pose. In-flight signals keep
   // travelling instead of blocking input or jumping back to the start.
   play(symbol.value, [
     { transform: getComputedStyle(symbol.value).transform },
-    { transform: `scale(${.94 + charge * .04},${.94 - charge * .055})`, offset: .2 },
-    { transform: `scale(${1.025 - charge * .035},${1.025 + charge * .045})`, offset: .62 },
+    { transform: `scale(${.94 + power * .04},${.94 - power * .055})`, offset: .2 },
+    { transform: `rotate(${(clickCount % 2 ? 1 : -1) * power * 7}deg) scale(${1.025 + power * .05},${1.025 + power * .09})`, offset: .62 },
     { transform: 'none' },
-  ], 230 - charge * 60, 0, 'cubic-bezier(.22, .8, .3, 1)');
+  ], 230 - power * 60, 0, 'cubic-bezier(.22, .8, .3, 1)');
   play(startNode.value, [
     { transform: getComputedStyle(startNode.value).transform },
-    { transform: `scale(${1.24 + charge * .22})`, offset: .35 }, { transform: 'none' },
+    { transform: `scale(${1.24 + power * .22})`, offset: .35 }, { transform: 'none' },
   ], 170, 0, 'cubic-bezier(.22, .8, .3, 1)');
 
   // Reuse a bounded pool. Rapid clicks recycle only the oldest pulse,
@@ -180,6 +203,7 @@ function illuminate() {
 
 onBeforeUnmount(() => {
   stopBurst();
+  if (chargeTimer !== null) clearTimeout(chargeTimer);
   for (const animation of animations.values()) animation.cancel();
   animations.clear();
 });
@@ -188,6 +212,9 @@ onBeforeUnmount(() => {
 <template>
   <button ref="logo" type="button" class="brand-logo" v-app-tooltip="{ content: t('app.logoInteraction'), placement: 'bottom' }"
     :aria-label="t('app.logoInteraction')" @click="illuminate" @dblclick.stop>
+    <svg class="brand-charge" :class="{ 'is-charging': charge > 0 }" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="33" height="33" rx="11" pathLength="100" :style="{ strokeDashoffset: 100 - charge * 100 }" />
+    </svg>
     <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
       <g ref="symbol" class="brand-symbol">
         <path :d="route" class="brand-trace" />
@@ -204,6 +231,7 @@ onBeforeUnmount(() => {
       </g>
     </svg>
   </button>
+  <LogoHint :logo="logo" :clicks="clicks" :quiet="quiet" @tap="illuminate" />
   <Teleport to="body">
     <div ref="fireworks" class="brand-fireworks" aria-hidden="true" data-active="false">
       <i class="brand-burst-ring" /><i class="brand-burst-ring is-accent" />
@@ -238,6 +266,9 @@ onBeforeUnmount(() => {
   pointer-events: none;
   transition: transform 220ms var(--ease-out);
 }
+.brand-charge { position: absolute; inset: 0; width: 36px; height: 36px; overflow: visible; opacity: 0; pointer-events: none; transition: opacity 260ms var(--ease-out); }
+.brand-charge.is-charging { opacity: 1; }
+.brand-charge rect { stroke: var(--brand-accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 100; transition: stroke-dashoffset 240ms var(--ease-out); }
 .brand-symbol { transform-origin: 32px 32px; opacity: 1; transition: opacity 160ms var(--ease-out); }
 .brand-trace, .brand-trail { stroke-width: 6; stroke-linecap: round; stroke-linejoin: round; }
 .brand-trace { stroke: var(--bg-brand); }

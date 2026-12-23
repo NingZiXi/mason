@@ -455,6 +455,16 @@ export default {
     "skip": "애니메이션 건너뛰기",
     "bubblePaint": "이쪽은 내가 칠할게",
     "bubbleDone": "마지막 장식 하나",
+    "bubblePull": "하나, 둘, 밀어!",
+    "bubblePoke": "앗, 간지러워!",
+    "hintInvite": "쉿… 로고를 눌러 볼래요?",
+    "hintMore": "켜졌다! 한 번 더",
+    "hintCharge": "에너지가 모이고 있어요… 계속!",
+    "hintAlmost": "거의 다 왔어요, {n}번 더!",
+    "hintNow": "간다!",
+    "stepPaint": "롤러로 칠하는 중…",
+    "stepPrint": "스퀴지로 ‘{skin}’ 인쇄 중",
+    "stepTouch": "마지막 조각을 꾹",
     "performing": "작은 커서들이 ‘{skin}’ 테마로 꾸미고 있어요"
   },
   "mode": {

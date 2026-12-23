@@ -455,6 +455,16 @@ export default {
     "skip": "演出をスキップ",
     "bubblePaint": "こっちは任せて",
     "bubbleDone": "最後のひと飾り",
+    "bubblePull": "せーの、スキージ！",
+    "bubblePoke": "わっ、くすぐったい！",
+    "hintInvite": "ねえ…ロゴを押してみて？",
+    "hintMore": "光った！もう一回",
+    "hintCharge": "パワーがたまってる…止めないで！",
+    "hintAlmost": "もうすこし、あと {n} 回！",
+    "hintNow": "いくよ！",
+    "stepPaint": "ローラーで下塗り中…",
+    "stepPrint": "スキージで「{skin}」を印刷",
+    "stepTouch": "最後のパーツをぽんっ",
     "performing": "小さなカーソルたちが「{skin}」に模様替え中"
   },
   "mode": {

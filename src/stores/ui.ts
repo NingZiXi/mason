@@ -45,6 +45,8 @@ export const useUiStore = defineStore("ui", () => {
   const savedSkin = readStored<Skin>(SKIN_KEY, "classic", ["classic", "sakura"]);
   const skin = ref<Skin>(savedSkin === "sakura" && !sakuraUnlocked.value ? "classic" : savedSkin);
   const skinCelebrationActive = ref(false);
+  /** The scene has started moving; earlier its snapshot is still being taken. */
+  const skinCelebrationPlaying = ref(false);
   const skinCelebrationWasUnlocked = ref(false);
   const skinBeforeCelebration = ref<Skin>(skin.value);
   const skinCelebrationTarget = computed<Skin>(() => skinBeforeCelebration.value === "classic" ? "sakura" : "classic");
@@ -61,6 +63,9 @@ export const useUiStore = defineStore("ui", () => {
   const stencilFabricationMode = ref<StencilFabricationMode>(readStored<StencilFabricationMode>(STENCIL_FABRICATION_MODE_KEY, "3d", ["3d", "laser"]));
   const onboardingSeen = ref(readBoolean(ONBOARDING_KEY, false));
   const inspectionOnboardingSeen = ref(readBoolean(INSPECTION_ONBOARDING_KEY, false));
+
+  // Every launch nudges towards the hidden skin after the tour, until it is found.
+  const skinHintAvailable = computed(() => onboardingSeen.value && !sakuraUnlocked.value);
 
   function dismissOnboarding() {
     onboardingSeen.value = true;
@@ -128,6 +133,7 @@ export const useUiStore = defineStore("ui", () => {
     if (keep) previewCelebrationSkin();
     else setSkin(skinBeforeCelebration.value);
     skinCelebrationActive.value = false;
+    skinCelebrationPlaying.value = false;
   }
 
   function setLocale(l: LocalePreference) {
@@ -172,10 +178,10 @@ export const useUiStore = defineStore("ui", () => {
     try { localStorage.setItem(STENCIL_FABRICATION_MODE_KEY, mode); } catch { /* ignore */ }
   });
 
-  return { theme, resolvedTheme, skin, sakuraUnlocked, skinCelebrationActive,
+  return { theme, resolvedTheme, skin, sakuraUnlocked, skinCelebrationActive, skinCelebrationPlaying,
     skinCelebrationWasUnlocked, skinBeforeCelebration, skinCelebrationTarget, setSkin, beginSkinCelebration,
     previewCelebrationSkin, endSkinCelebration, locale, resolvedLocale, checkUpdatesOnStartup, defaultExportFormat, stencilFabricationMode,
-    onboardingSeen, dismissOnboarding, inspectionOnboardingSeen, dismissInspectionOnboarding, setTheme, setLocale };
+    skinHintAvailable, onboardingSeen, dismissOnboarding, inspectionOnboardingSeen, dismissInspectionOnboarding, setTheme, setLocale };
 });
 
 if (import.meta.hot) {

@@ -308,3 +308,7 @@ input[type='radio']:focus-visible {
 .preset-switch-choice:focus-visible { outline: 2px solid var(--interaction-border); outline-offset: 2px; }
 
 /* Desktop motion is always enabled, independently of the OS animation setting. */
+
+/* Choosing a skin in Settings spreads it from the clicked card. */
+html.skin-rippling * { transition: none !important; }
+html.skin-rippling::view-transition-old(root), html.skin-rippling::view-transition-new(root) { animation: none; mix-blend-mode: normal; }

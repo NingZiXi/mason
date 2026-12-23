@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, watch } from "vue";
+import { computed, nextTick, ref, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useUiStore } from "../stores/ui";
+import { useUiStore, type Skin } from "../stores/ui";
+import { rippleSkin } from "../lib/skin-ripple";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getVersion } from "@tauri-apps/api/app";
 import { isTauri } from "@tauri-apps/api/core";
@@ -116,6 +117,14 @@ function onSettingsClosed() {
   if (!replayTour.value) return;
   replayTour.value = false;
   emit("startTour");
+}
+
+function chooseSkin(skin: Skin, event: MouseEvent) {
+  if (ui.skin === skin) return;
+  const card = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  // Keyboard activation has no pointer position; start from the card itself.
+  const origin = event.detail ? { x: event.clientX, y: event.clientY } : { x: card.left + card.width / 2, y: card.top + card.height / 2 };
+  void rippleSkin(origin, async () => { ui.setSkin(skin); await nextTick(); });
 }
 </script>
 
@@ -349,7 +358,7 @@ function onSettingsClosed() {
               <div class="skin-options" role="group" :aria-label="t('skin.title')">
                 <button v-for="skin in (['classic', 'sakura'] as const)" :key="skin" type="button"
                   class="skin-card" :class="{ 'is-selected': ui.skin === skin }"
-                  :aria-pressed="ui.skin === skin" :disabled="ui.skinCelebrationActive" @click="ui.setSkin(skin)">
+                  :aria-pressed="ui.skin === skin" :disabled="ui.skinCelebrationActive" @click="chooseSkin(skin, $event)">
                   <span class="skin-preview" :class="`skin-preview--${skin}`" aria-hidden="true">
                     <span class="skin-preview-header"><i /><i /><i /></span>
                     <span class="skin-preview-sidebar"><i /><i /><i /></span>
