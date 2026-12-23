@@ -1,7 +1,7 @@
 """Verify the shipped macOS app and its embedded native engine, without launching it.
 
-This checks signature integrity, not Gatekeeper approval or notarization. Ad-hoc
-signed builds still require the user to allow the app in macOS security settings.
+This checks signature integrity and asks Gatekeeper to assess the app as a user
+would on first launch. It also checks the DMG's Applications drag-install alias.
 """
 import argparse
 from pathlib import Path
@@ -108,10 +108,12 @@ def sign_runtime_tree(root: Path) -> None:
     print(f"Runtime signature integrity OK: {checked} native files, {repaired} repaired")
 
 
-def verify_app(app: Path) -> None:
+def verify_app(app: Path, gatekeeper: bool = True) -> None:
     if not (app / "Contents/Info.plist").is_file():
         raise ValueError(f"Not a macOS application bundle: {app}")
     run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)])
+    if gatekeeper:
+        run(["spctl", "--assess", "--type", "execute", "--verbose=2", str(app)])
     # Resources are sealed as data by the outer app signature. Verify each native
     # dependency too: --deep alone need not inspect code stored in Resources.
     for path in native_runtimes(app / "Contents/Resources"):
@@ -119,7 +121,7 @@ def verify_app(app: Path) -> None:
     print(f"Signature integrity OK: {app}")
 
 
-def verify_dmg(dmg: Path, app_name: str) -> None:
+def verify_dmg(dmg: Path, app_name: str, gatekeeper: bool = True) -> None:
     if not dmg.is_file():
         raise ValueError(f"Missing disk image: {dmg}")
     run(["hdiutil", "verify", str(dmg)])
@@ -131,20 +133,22 @@ def verify_dmg(dmg: Path, app_name: str) -> None:
             run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
                  "-mountpoint", str(mountpoint), str(dmg)])
             mounted = True
-            verify_app(mountpoint / app_name)
+            if not (mountpoint / "Applications").is_dir():
+                raise ValueError(f"DMG is missing its Applications drag-install shortcut: {dmg}")
+            verify_app(mountpoint / app_name, gatekeeper)
         finally:
             if mounted:
                 run(["hdiutil", "detach", str(mountpoint)])
 
 
-def verify_archive(archive: Path, app_name: str) -> None:
+def verify_archive(archive: Path, app_name: str, gatekeeper: bool = True) -> None:
     with tempfile.TemporaryDirectory(prefix="mason-updater-check-") as temp:
         with tarfile.open(archive, "r:gz") as bundle:
             bundle.extractall(temp, filter="data")
         entries = list(Path(temp).iterdir())
         if len(entries) != 1 or entries[0].name != app_name:
             raise ValueError(f"Unexpected updater archive contents: {archive}")
-        verify_app(entries[0])
+        verify_app(entries[0], gatekeeper)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -155,6 +159,8 @@ def main(argv: list[str] | None = None) -> None:
                       help="Repair native signatures in the source runtime, before app packaging")
     parser.add_argument("--dmg", nargs="+", type=Path)
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--skip-gatekeeper-assessment", action="store_true",
+                        help="Check bundle signatures without asserting Developer ID acceptance")
     args = parser.parse_args(argv)
     if args.sign_runtime_tree is not None:
         if args.dmg or args.archive:
@@ -163,10 +169,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     if not args.dmg or args.archive is None:
         parser.error("--app requires both --archive and --dmg")
-    verify_app(args.app)
-    verify_archive(args.archive, args.app.name)
+    gatekeeper = not args.skip_gatekeeper_assessment
+    verify_app(args.app, gatekeeper)
+    verify_archive(args.archive, args.app.name, gatekeeper)
     for dmg in args.dmg:
-        verify_dmg(dmg, args.app.name)
+        verify_dmg(dmg, args.app.name, gatekeeper)
 
 
 if __name__ == "__main__":

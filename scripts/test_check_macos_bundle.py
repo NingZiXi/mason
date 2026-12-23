@@ -54,17 +54,33 @@ class MacOSBundleCheckTests(unittest.TestCase):
         checker.verify_app(app)
         self.assertEqual(run.call_args_list[0].args[0],
                          ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)])
-        checked = {call.args[0][-1] for call in run.call_args_list[1:]}
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["spctl", "--assess", "--type", "execute", "--verbose=2", str(app)])
+        checked = {call.args[0][-1] for call in run.call_args_list[2:]}
         self.assertEqual(checked, {str(engine), str(library)})
 
     def test_rejects_missing_app(self):
         with self.assertRaises(ValueError):
             checker.verify_app(self.root / "Mason.app")
 
+    @patch.object(checker, "run")
+    def test_can_check_adhoc_bundle_without_claiming_gatekeeper_acceptance(self, run):
+        app = self.root / "Mason.app"
+        self.write("Mason.app/Contents/Info.plist", b"plist")
+        (app / "Contents/Resources").mkdir()
+        checker.verify_app(app, gatekeeper=False)
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], ["codesign"])
+
     @patch.object(checker, "verify_app", side_effect=ValueError("invalid signature"))
     @patch.object(checker, "run")
     def test_unmounts_disk_image_even_when_app_verification_fails(self, run, verify_app):
         dmg = self.write("Mason.dmg", b"image")
+
+        def mount(command):
+            if command[1] == "attach":
+                (Path(command[6]) / "Applications").mkdir()
+
+        run.side_effect = mount
         with self.assertRaisesRegex(ValueError, "invalid signature"):
             checker.verify_dmg(dmg, "Mason.app")
         commands = [call.args[0] for call in run.call_args_list]
@@ -78,6 +94,15 @@ class MacOSBundleCheckTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             checker.verify_dmg(dmg, "Mason.app")
         self.assertEqual(run.call_count, 2)
+
+    @patch.object(checker, "verify_app")
+    @patch.object(checker, "run")
+    def test_rejects_dmg_without_applications_drag_install_shortcut(self, run, verify_app):
+        dmg = self.write("Mason.dmg", b"image")
+        with self.assertRaisesRegex(ValueError, "Applications drag-install shortcut"):
+            checker.verify_dmg(dmg, "Mason.app")
+        verify_app.assert_not_called()
+        self.assertEqual(run.call_args_list[-1].args[0][:2], ["hdiutil", "detach"])
 
     @patch.object(checker, "verify_app")
     def test_checks_extracted_updater_archive(self, verify_app):
@@ -215,9 +240,9 @@ class MacOSBundleCheckTests(unittest.TestCase):
     @patch.object(checker, "verify_app")
     def test_original_verification_cli_still_checks_app_archive_and_disk_image(self, app, archive, dmg):
         checker.main(["--app", "Mason.app", "--archive", "Mason.app.tar.gz", "--dmg", "Mason.dmg"])
-        app.assert_called_once_with(Path("Mason.app"))
-        archive.assert_called_once_with(Path("Mason.app.tar.gz"), "Mason.app")
-        dmg.assert_called_once_with(Path("Mason.dmg"), "Mason.app")
+        app.assert_called_once_with(Path("Mason.app"), True)
+        archive.assert_called_once_with(Path("Mason.app.tar.gz"), "Mason.app", True)
+        dmg.assert_called_once_with(Path("Mason.dmg"), "Mason.app", True)
 
     def test_unix_build_signs_only_on_macos_after_all_environment_mutations_and_smoke_checks(self):
         script = Path(__file__).with_name("build-python-env.sh").read_text(encoding="utf-8")
