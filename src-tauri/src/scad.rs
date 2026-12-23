@@ -15,14 +15,55 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex as StdMutex, OnceLock};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::time::{timeout, Duration};
 
 const REQUEST_TIMEOUT_SECS: u64 = 120;
+/// Restarting the CAD runtime costs about two seconds, usually longer than the
+/// work being cancelled. Let a nearly finished part complete before killing it.
+const INTERRUPT_GRACE: Duration = Duration::from_millis(1500);
+
+/// Compiled modules of the bundled engine, outside the signed application.
+static BYTECODE_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN: Notify = Notify::const_new();
+
+pub fn set_bytecode_cache(dir: PathBuf) { let _ = BYTECODE_CACHE.set(dir); }
+
+/// The bundled engine ships without `.pyc` files and must stay read-only, so
+/// every start used to recompile thousands of modules. External interpreters
+/// already have their own compiled packages and keep the default behaviour.
+fn use_bytecode_cache(cmd: &mut std::process::Command, python: &str, cache: Option<&std::path::Path>) {
+    let bundled = std::path::Path::new(python).ancestors().skip(1).take(2)
+        .any(|dir| dir.file_name().is_some_and(|name| name == "python-env"));
+    if let (true, Some(cache)) = (bundled, cache) {
+        cmd.env_remove("PYTHONDONTWRITEBYTECODE").env("PYTHONPYCACHEPREFIX", cache);
+    }
+}
+
+async fn shutdown_requested() {
+    loop {
+        let requested = SHUTDOWN.notified();
+        if SHUTTING_DOWN.load(Ordering::SeqCst) { return; }
+        requested.await;
+    }
+}
+
+/// Static workers are never dropped, so `kill_on_drop` does not cover app exit.
+/// A long calculation would otherwise outlive Mason and lock its Python files.
+pub async fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    SHUTDOWN.notify_waiters();
+    for cell in [&SERVER, &EXPORT_SERVER].into_iter().filter_map(OnceLock::get) {
+        if let Ok(mut guard) = timeout(Duration::from_secs(1), cell.lock()).await {
+            if let Some(mut server) = guard.take() { let _ = server.child.kill().await; }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 协议结构
@@ -119,9 +160,11 @@ async fn spawn_server(
         .open(log_path)
         .map_err(|e| AppError::Other(format!("打开日志文件失败 {}: {}", log_path.display(), e)))?;
 
-    let mut cmd = Command::from(python_detect::python_command(python_path));
+    let mut cmd = python_detect::python_command(python_path);
     // The bundled engine lives inside the signed app; imports must not write
     // __pycache__ files into its resources after installation.
+    use_bytecode_cache(&mut cmd, python_path, BYTECODE_CACHE.get().map(PathBuf::as_path));
+    let mut cmd = Command::from(cmd);
     cmd.arg("-u") // 关键:禁用 stdout 缓冲,行协议才实时
         .arg(script_path)
         .arg("--server")
@@ -153,18 +196,20 @@ async fn spawn_server(
     let reader_pending = pending.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buf = String::new();
+        // Bytes, not read_line: a native library printing non-UTF-8 text would
+        // end the loop and make a healthy worker look like it had crashed.
+        let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader.read_line(&mut buf).await {
+            match reader.read_until(b'\n', &mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let line = buf.trim();
+                    let line = buf.trim_ascii();
                     if line.is_empty() {
                         continue;
                     }
                     // 只认协议 JSON;杂散输出(Python 库往 stdout 打印的东西)忽略
-                    if let Ok(resp) = serde_json::from_str::<ServerResponse>(line) {
+                    if let Ok(resp) = serde_json::from_slice::<ServerResponse>(line) {
                         if let Some(tx) = reader_pending.lock().unwrap().remove(&resp.id) {
                             let _ = tx.send(resp);
                         }
@@ -247,9 +292,11 @@ impl Server {
 
 /// 读取诊断日志尾部(空行剔除,限制条数与总长度,避免撑爆 UI 提示)
 fn log_tail(path: &std::path::Path, max_lines: usize) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // Native libraries may log in the system code page; never lose the traceback.
+    let Ok(bytes) = std::fs::read(path) else {
         return String::new();
     };
+    let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64 * 1024)..]);
     let lines: Vec<&str> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -472,42 +519,50 @@ async fn run_server_request(
     selected_ids: Option<&[String]>,
     ticket: Option<&generation::Ticket<'_>>,
 ) -> Result<ServerResponse, AppError> {
-    let work = async {
-        ensure_server(guard, python, script_path, log_path).await?;
-        if let Some(ticket) = ticket {
-            ticket.check()?;
-        }
-        guard.as_mut().unwrap().request(cmd, part, format, params, output, gap, selected_ids).await
-    };
-    let result = if let Some(ticket) = ticket {
-        tokio::select! {
-            biased;
-            _ = ticket.interrupted() => Err(AppError::Cancelled),
-            result = work => result,
-        }
-    } else {
-        work.await
-    };
-    match result {
-        Ok(resp) => {
+    // `reusable`: the worker is idle again and can serve the next request.
+    let (result, reusable) = {
+        let mut work = std::pin::pin!(async {
+            ensure_server(guard, python, script_path, log_path).await?;
             if let Some(ticket) = ticket {
                 ticket.check()?;
             }
-            Ok(resp)
-        }
-        Err(e) => {
-            // Reap before releasing admission; otherwise a cancelled OCC process
-            // could continue consuming CPU beside its replacement.
-            // A soft cancellation noticed after startup has no calculation to
-            // stop. Preserve this freshly warmed process for the latest job.
-            if !matches!(e, AppError::Cancelled) || ticket.as_ref().is_some_and(|t| t.is_interrupted()) {
-                if let Some(mut s) = guard.take() {
-                    let _ = s.child.kill().await;
-                }
+            guard.as_mut().unwrap().request(cmd, part, format, params, output, gap, selected_ids).await
+        });
+        // A soft cancellation noticed after startup has no calculation to stop,
+        // so its freshly warmed process also stays available.
+        let idle = |result: &Result<ServerResponse, AppError>| matches!(result, Ok(_) | Err(AppError::Cancelled));
+        let interrupted = async {
+            match ticket {
+                Some(ticket) => ticket.interrupted().await,
+                None => std::future::pending().await,
             }
-            Err(e)
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown_requested() => (Err(AppError::Cancelled), false),
+            _ = interrupted => {
+                let finished = tokio::select! {
+                    biased;
+                    _ = shutdown_requested() => false,
+                    result = timeout(INTERRUPT_GRACE, &mut work) => result.is_ok_and(|result| idle(&result)),
+                };
+                (Err(AppError::Cancelled), finished)
+            }
+            result = &mut work => { let reusable = idle(&result); (result, reusable) }
+        }
+    };
+    if !reusable {
+        // Reap before releasing admission; otherwise a cancelled OCC process
+        // could continue consuming CPU beside its replacement.
+        if let Some(mut s) = guard.take() {
+            let _ = s.child.kill().await;
         }
     }
+    let response = result?;
+    if let Some(ticket) = ticket {
+        ticket.check()?;
+    }
+    Ok(response)
 }
 
 /// 计算单个部件体积(mm³)与表面积(mm²),供前端"打印信息卡"估算耗材
@@ -697,6 +752,73 @@ for line in sys.stdin:
             server.request("ping", None, None, None, None, None, None)).await.unwrap().unwrap();
         assert!(response.ok);
         server.child.kill().await.unwrap();
+    }
+
+    #[test]
+    fn only_the_bundled_engine_uses_the_external_bytecode_cache() {
+        let cache = std::path::Path::new("cache");
+        let env = |python: &str, cache| {
+            let mut cmd = python_detect::python_command(python);
+            use_bytecode_cache(&mut cmd, python, cache);
+            let value = |name: &str| cmd.get_envs().find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value).map(|value| value.to_string_lossy().into_owned());
+            (value("PYTHONDONTWRITEBYTECODE"), value("PYTHONPYCACHEPREFIX"))
+        };
+        for bundled in ["app/python-env/python.exe", "app/python-env/bin/python3"] {
+            assert_eq!(env(bundled, Some(cache)), (None, Some("cache".into())));
+            assert_eq!(env(bundled, None), (Some("1".into()), None));
+        }
+        assert_eq!(env("Python312/python.exe", Some(cache)), (Some("1".into()), None));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_output_neither_stops_the_protocol_nor_hides_the_traceback() {
+        let python = python_detect::find_python_in_path().expect("Python on test host");
+        let script = TempArtifact::new("py");
+        let log = TempArtifact::new("encoding.log");
+        std::fs::write(&script.0, r#"
+import json, os, sys
+os.write(1, b'\xc4\xe3\xba\xc3\n')
+request = json.loads(sys.stdin.readline())
+print(json.dumps({'id': request['id'], 'ok': True, 'pong': True}), flush=True)
+sys.stdin.readline()
+os.write(2, b'\xb4\xed\xce\xf3 native loader failed\n')
+"#).unwrap();
+        let mut server = spawn_server(&python, &script.0, &log.0).await.unwrap();
+        assert!(server.request("ping", None, None, None, None, None, None).await.unwrap().pong);
+        let error = server.request("ping", None, None, None, None, None, None).await.unwrap_err();
+        assert!(error.to_string().contains("native loader failed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn interrupting_nearly_finished_work_keeps_the_warm_worker() {
+        let python = python_detect::find_python_in_path().expect("Python on test host");
+        let script = TempArtifact::new("py");
+        let log = TempArtifact::new("grace.log");
+        std::fs::write(&script.0, r#"
+import json, sys, time
+for line in sys.stdin:
+    r = json.loads(line)
+    if r['cmd'] == 'generate': time.sleep(0.3)
+    print(json.dumps({'id': r['id'], 'ok': True, 'pong': r['cmd'] == 'ping'}), flush=True)
+"#).unwrap();
+        let mut worker = None;
+        ensure_server(&mut worker, &python, &script.0, &log.0).await.unwrap();
+        let pid = worker.as_ref().unwrap().child.id();
+        let scheduler = generation::Scheduler::default();
+        let ticket = scheduler.register(Some("preload".into()), 1);
+        ticket.acquire().await.unwrap();
+        let (result, _) = tokio::join!(
+            run_server_request(&mut worker, &python, &script.0, &log.0,
+                "generate", None, None, None, None, None, None, Some(&ticket)),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                scheduler.cancel(&["preload".into()], true);
+            },
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(worker.as_ref().unwrap().child.id(), pid);
+        worker.unwrap().child.kill().await.unwrap();
     }
 
     #[test]

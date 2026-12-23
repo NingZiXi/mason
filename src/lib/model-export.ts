@@ -3,7 +3,8 @@ import type { JigPrintSide } from './component-relief';
 import { exportsBothJigSides, isReversibleJig, jigConfigForSide } from './jig-printing';
 import { buildScadParams, previewPartParams } from './model-params';
 
-type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+type Invoke = <T>(command: string, args?: Record<string, unknown> | ArrayBuffer,
+  options?: { headers: Record<string, string> }) => Promise<T>;
 
 export type ModelPartName = 'base' | 'insert' | 'cover' | 'stencil_top' | 'stencil_bottom';
 export type ModelExportFormat = 'stl' | 'step' | 'dxf';
@@ -124,19 +125,21 @@ export async function exportModels(options: {
     });
     checkActive();
     phase = 'write';
-    const separator = transaction.directory.includes('\\') ? '\\' : '/';
     for (const part of options.parts) {
       failedPart = part.name;
       failedSide = part.jigSide;
       checkActive();
       options.onProgress?.({ phase: 'write', part: part.name, ...(part.jigSide ? { side: part.jigSide } : {}), current: completed + 1, total: options.parts.length });
-      const path = `${transaction.directory}${separator}${part.filename}`;
+      const { token } = transaction;
       if (part.bytes) {
-        await options.invoke('write_file_bytes', { path, bytes: part.bytes });
+        // A raw body stays binary; inside an argument object it becomes a JSON number array.
+        await options.invoke('write_file_bytes', part.bytes, {
+          headers: { 'x-export-token': token, 'x-export-filename': part.filename },
+        });
       } else {
         const params = part.params ?? options.params;
         if (!params) throw new Error('No model parameters to export');
-        await options.invoke('export_stl', { params, part: part.rust, outputPath: path });
+        await options.invoke('export_stl', { params, part: part.rust, token, filename: part.filename });
       }
       completed += 1;
       checkActive();

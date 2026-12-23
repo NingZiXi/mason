@@ -301,6 +301,7 @@ impl Part {
 
 const STORE_FILE: &str = "settings.json";
 const KEY_PYTHON_PATH: &str = "python_path";
+const MAX_DROPPED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 引擎状态与一键配置
@@ -399,9 +400,29 @@ pub async fn get_engine_status(app: AppHandle) -> Result<EngineStatus, AppError>
     }
 }
 
+/// Installers may print the system code page. `lines()` stops at the first
+/// invalid byte, which closes the pipe and can fail an otherwise good install.
+fn for_each_line(output: impl std::io::Read, mut emit: impl FnMut(String)) {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(output);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        emit(String::from_utf8_lossy(line.trim_ascii_end()).into_owned());
+        line.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installer_output_continues_after_invalid_utf8() {
+    let mut lines = Vec::new();
+    for_each_line(&b"first\r\n\xc4\xe3\nlast"[..], |line| lines.push(line));
+    assert_eq!(lines.len(), 3);
+    assert_eq!((lines[0].as_str(), lines[2].as_str()), ("first", "last"));
+}
+
 /// 逐行读取子进程输出并 emit 到前端;返回是否退出成功
 async fn run_with_log(app: &AppHandle, mut cmd: std::process::Command) -> Result<(), AppError> {
-    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     use tauri::Emitter;
 
@@ -423,15 +444,11 @@ async fn run_with_log(app: &AppHandle, mut cmd: std::process::Command) -> Result
 
     let h_stdout = app.clone();
     let t_out = tokio::task::spawn_blocking(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = h_stdout.emit("install-log", line);
-        }
+        for_each_line(stdout, |line| { let _ = h_stdout.emit("install-log", line); });
     });
     let h_err = app.clone();
     let t_err = tokio::task::spawn_blocking(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let _ = h_err.emit("install-log", line);
-        }
+        for_each_line(stderr, |line| { let _ = h_err.emit("install-log", line); });
     });
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
@@ -679,14 +696,22 @@ pub async fn merge_component_relief(
         selected_ids.as_deref(), request_id).await
 }
 
-/// 把单个部件渲染到指定路径(供前端导出 STL 文件)
+fn staged_export_file(token: &str, filename: &str) -> Result<PathBuf, AppError> {
+    crate::export_directory::transactions().lock()
+        .map_err(|_| AppError::Other("Export transaction lock failed".into()))?
+        .staged_file(token, filename).map_err(AppError::from)
+}
+
+/// 把单个部件渲染到导出事务的暂存目录
 #[tauri::command]
 pub async fn export_stl(
     app: AppHandle,
     params: ScadParams,
     part: Part,
-    output_path: String,
-) -> Result<String, AppError> {
+    token: String,
+    filename: String,
+) -> Result<(), AppError> {
+    let path = staged_export_file(&token, &filename)?;
     let configured = app
         .store(STORE_FILE)
         .ok()
@@ -694,16 +719,37 @@ pub async fn export_stl(
         .and_then(|v| v.as_str().map(String::from))
         .filter(|s| !s.is_empty());
 
-    let path = PathBuf::from(&output_path);
-    scad::render_to_file(&app, configured.as_deref(), &params, part, &path).await?;
-    Ok(output_path)
+    scad::render_to_file(&app, configured.as_deref(), &params, part, &path).await
 }
 
-/// 把字节写入指定路径(供前端把缓存的 STL bytes 直接落盘,避免重复生成)
+/// 把前端缓存的模型字节写入导出暂存目录,避免重复生成。
+/// 走 IPC 二进制请求体:JSON 数字数组会让数 MB 的模型膨胀数倍并阻塞界面
 #[tauri::command]
-pub async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<(), AppError> {
-    std::fs::write(&path, bytes)
-        .map_err(|e| AppError::Io(format!("写入文件失败 {}: {}", path, e)))
+pub async fn write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), AppError> {
+    let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok())
+        .ok_or_else(|| AppError::Other(format!("Missing export header: {name}")));
+    let path = staged_export_file(header("x-export-token")?, header("x-export-filename")?)?;
+    let bytes = request_bytes(request.body())?;
+    std::fs::write(&path, &*bytes)
+        .map_err(|e| AppError::Io(format!("写入文件失败 {}: {}", path.display(), e)))
+}
+
+/// Tauri's postMessage fallback delivers a binary body as a JSON number array.
+fn request_bytes(body: &tauri::ipc::InvokeBody) -> Result<std::borrow::Cow<'_, [u8]>, AppError> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.into()),
+        tauri::ipc::InvokeBody::Json(value) => Vec::<u8>::deserialize(value).map(Into::into)
+            .map_err(|e| AppError::Other(format!("Invalid export data: {e}"))),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn export_bytes_accept_binary_and_fallback_bodies() {
+    use tauri::ipc::InvokeBody;
+    assert_eq!(&*request_bytes(&InvokeBody::Raw(vec![0, 255])).unwrap(), [0, 255]);
+    assert_eq!(&*request_bytes(&InvokeBody::Json(serde_json::json!([0, 255]))).unwrap(), [0, 255]);
+    assert!(request_bytes(&InvokeBody::Json(serde_json::json!([256]))).is_err());
 }
 
 #[tauri::command]
@@ -733,6 +779,12 @@ pub async fn abort_model_export(token: String) -> Result<(), AppError> {
 /// 读取拖入的文件,供 drag-drop 后使用
 #[tauri::command]
 pub async fn read_dropped_file(path: String) -> Result<tauri::ipc::Response, AppError> {
+    // Dropped by mistake, a disk image or video would otherwise be loaded whole.
+    let metadata = tokio::fs::metadata(&path).await
+        .map_err(|e| AppError::Io(format!("读取文件失败 {}: {}", path, e)))?;
+    if !metadata.is_file() || metadata.len() > MAX_DROPPED_FILE_BYTES {
+        return Err(AppError::Io(format!("无法读取 {}: 不是普通文件或超过 256 MB", path)));
+    }
     let bytes = tokio::fs::read(&path).await
         .map_err(|e| AppError::Io(format!("读取文件失败 {}: {}", path, e)))?;
     Ok(tauri::ipc::Response::new(bytes))

@@ -299,9 +299,8 @@ function onWidthDown(e: MouseEvent) {
 function onWidthMove(e: MouseEvent) {
   if (!isResizingWidth) return;
   const newWidth = widthStartW + (e.clientX - widthStartX);
-  if (newWidth >= SIDEBAR_MIN && newWidth <= SIDEBAR_MAX) {
-    sidebarWidth.value = newWidth;
-  }
+  // Clamp: a fast drag can skip past the limit between two pointer events.
+  sidebarWidth.value = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, newWidth));
 }
 
 function onWidthUp() {

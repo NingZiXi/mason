@@ -407,6 +407,30 @@ export function buildJigAssembly(
   return group;
 }
 
+/** Minimal assemblies with every material variant of the real one: opaque, and
+ * translucent for layer fades and relief inspection. Three.js frees a shader
+ * with its last material, so whoever compiles these keeps them to stay warm. */
+export function buildAssemblyShaderWarmup(environmentMap: THREE.Texture | null, palette: ModelPalette): THREE.Group[] {
+  const square: Array<[number, number]> = [[-5, -5], [5, -5], [5, 5], [-5, 5]];
+  const pads: PadPolygon[] = [{ type: "rect", cx: 0, cy: 0, polarity: "D", parts: [{ polarity: "D", points: square }] }];
+  return [false, true].map(translucent => {
+    // Generated STL parts carry position and normal only; matching attributes
+    // are required for the shader variant to be shared.
+    const part = new THREE.BoxGeometry(1, 1, 1).toNonIndexed().deleteAttribute("uv");
+    const group = buildJigAssembly({ insert: part, base: part, cover: part }, {
+      insertHeight: 10, baseHeight: 4, topCoverHeight: 4, screwSpec: "M3", useHexNut: true, nutAcrossFlats: 5.5, nutHeight: 2.4,
+      screwPositions: [[0, 0]], pcbOutlinePoints: square, stencilSizeX: 10, stencilSizeY: 10,
+      stencilPadsTop: pads, stencilPadsBottom: pads, environmentMap, palette,
+    });
+    part.dispose();
+    if (translucent) for (const state of getAppearance(group).parts) {
+      state.opacity = 0.5;
+      applyPartAppearance(state, getAppearance(group));
+    }
+    return group;
+  });
+}
+
 /** Assembly owns its clones and fasteners, never the STL cache's geometry. */
 export function disposeJigAssembly(group: THREE.Group) {
   explosionStates.delete(group);

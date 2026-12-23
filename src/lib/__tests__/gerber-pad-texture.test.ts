@@ -137,6 +137,20 @@ describe('Gerber pad texture patches', () => {
     texture.dispose();
   });
 
+  it('draws plain contours directly with the same pixels as an isolated patch', () => {
+    const { sample, stats } = setup();
+    const shapes = [pad([part(rect(-.3, 0, 1.23, .77)), part(rect(.2, .1, .91, 1.13))]),
+      pad([part(rect(0, 0, .37, .41)), part(rect(.1, 0, .33, .29))], 'C'), pad([part(rect(0, 0, .11, .13))])];
+    const direct = createPadTexture(3, 3, shapes)!;
+    expect(stats.copies).toHaveLength(0);
+    // A clear part that touches nothing forces the isolated path.
+    const patched = createPadTexture(3, 3, shapes.map(shape => ({ ...shape, parts: [...shape.parts, ...remoteClear()] })))!;
+    expect(stats.copies).toHaveLength(3);
+    for (let x = -1.475; x < 1.5; x += .05) for (let y = -1.475; y < 1.5; y += .05)
+      expect(sample(direct, x, y)).toBeCloseTo(sample(patched, x, y), 10);
+    direct.dispose(); patched.dispose();
+  });
+
   it('retains inner rings of both dark and clear parts', () => {
     const { sample } = setup();
     const texture = createPadTexture(3, 3, [pad([part(rect(0, 0, 2, 2), 'D', [rect(0, 0, .4, .4)]),
@@ -151,7 +165,8 @@ describe('Gerber pad texture patches', () => {
     const { sample, stats } = setup();
     const texture = createPadTexture(3, 3, [pad([part(rect(0, 0, 2, 2))]), pad(remoteClear(), 'C'),
       pad([part([[0, 0], [1, 1]], 'D', [rect(0, 0, 3, 3)])])])!;
-    expect(stats.copies).toHaveLength(1);
+    // The plain pad is drawn directly and the other two contribute nothing.
+    expect(stats.copies).toHaveLength(0);
     expect(sample(texture, 0, 0)).toBe(1);
     texture.dispose();
   });

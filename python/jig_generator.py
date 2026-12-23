@@ -28,7 +28,46 @@ import sys
 from itertools import groupby
 from pathlib import Path
 
-import build123d as bd
+
+def _defer_unused_sklearn():
+    """build123d 0.12 imports scikit-learn only for its STL-to-BREP importer,
+    which Mason never calls. Loading it costs ~0.5s on every worker start.
+
+    Returns a cleanup callback: the placeholder exists only while build123d is
+    being imported, so later code always sees the real package. Other build123d
+    versions may use scikit-learn elsewhere and keep the regular import.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+    from types import ModuleType
+    try:
+        supported = version("build123d") == "0.12.0"
+    except PackageNotFoundError:
+        supported = False
+    if not supported or "sklearn" in sys.modules:
+        return lambda: None
+
+    def dbscan(*args, **kwargs):
+        from sklearn.cluster import DBSCAN
+        return DBSCAN(*args, **kwargs)
+
+    package, cluster = ModuleType("sklearn"), ModuleType("sklearn.cluster")
+    package.__path__ = []
+    package.cluster, cluster.DBSCAN = cluster, dbscan
+    placeholders = {"sklearn": package, "sklearn.cluster": cluster}
+    sys.modules.update(placeholders)
+
+    def restore():
+        for name, module in placeholders.items():
+            if sys.modules.get(name) is module:
+                del sys.modules[name]
+    return restore
+
+
+_restore_sklearn = _defer_unused_sklearn()
+try:
+    import build123d as bd
+finally:
+    _restore_sklearn()
 from build123d import (
     Cylinder, Axis, Mode,
     BuildPart, BuildSketch, BuildLine,
@@ -484,6 +523,23 @@ def compute_perimeter_screw_positions(jig, window_poly, spacing):
                 seen.add(key)
                 positions.append((x, y))
     return positions
+
+
+def _cylinders_at(positions, radius, height, z):
+    """One cylinder instanced at every position."""
+    if not positions:
+        return []
+    tool = Cylinder(radius, height)
+    return [tool.moved(bd.Location((x, y, z))) for x, y in positions]
+
+
+def _cut_all(part, tools):
+    """Subtract all tools in one boolean.
+
+    Cutting hole by hole re-intersects and cleans the growing solid every time;
+    one multi-tool cut yields the same shape for a fraction of the cost.
+    """
+    return part - tools if tools else part
 
 
 def chamfer_edges_at(part, z_level, length, max_radius):
@@ -1714,10 +1770,10 @@ def build_insert(p):
             part = part - bd.Compound(comp)
 
         # 4. 板内孔挖穿(从凸台顶到托盘底)
-        for hp in board_holes:
-            solid = poly_solid(hp.exterior.coords, total_h + 0.2)
-            if solid is not None:
-                part = part - solid.moved(bd.Location((0, 0, -0.1)))
+        part = _cut_all(part, [
+            solid.moved(bd.Location((0, 0, -0.1))) for hp in board_holes
+            if (solid := poly_solid(hp.exterior.coords, total_h + 0.2)) is not None
+        ])
 
         # 5. 底部圆形顶出孔:托盘底面 → PCB 槽底的竖直圆孔(从下方把 PCB 顶出)。
         #    新参数 eject_hole_diameter > 0 时使用手动孔径，并按短边留出 2mm 余量;
@@ -1731,17 +1787,17 @@ def build_insert(p):
                 list(eject_hole.geoms) if eject_hole.geom_type == "MultiPolygon"
                 else [eject_hole]
             )
-            for fp in ch_polys:
-                solid = poly_solid(fp.exterior.coords, total_h - pcb_t + 0.1)
-                if solid is not None:
-                    part = part - solid
+            part = _cut_all(part, [
+                solid for fp in ch_polys
+                if (solid := poly_solid(fp.exterior.coords, total_h - pcb_t + 0.1)) is not None
+            ])
 
         # 5.5 The same rounded takeout-notch footprints were used by preflight.
         floor_n, notch_polys = pry_notches
-        for notch_poly in notch_polys:
-            solid = poly_solid(notch_poly.exterior.coords, total_h - floor_n)
-            if solid is not None:
-                part = part - solid.moved(bd.Location((0, 0, floor_n)))
+        part = _cut_all(part, [
+            solid.moved(bd.Location((0, 0, floor_n))) for notch_poly in notch_polys
+            if (solid := poly_solid(notch_poly.exterior.coords, total_h - floor_n)) is not None
+        ])
 
     # 6. 4 角定位柱(与托盘一体,空心管结构,免螺丝):
     #    外 Ø9 / 内 Ø5(壁厚 2mm),贯穿托盘全高并向上伸出 cover_h,
@@ -1753,11 +1809,10 @@ def build_insert(p):
     post_h = total_h + cover_h
     r_post = corner_d / 2 + 2.0  # Ø9 柱
     r_bore = corner_d / 2        # Ø5 内孔,壁厚 2mm
-    for (x, y) in corner_screw_positions(window_poly, jig, p):
-        post = Cylinder(r_post, post_h)
-        part = part + post.moved(bd.Location((x, y, post_h / 2)))
-        bore = Cylinder(r_bore, post_h + 0.2)
-        part = part - bore.moved(bd.Location((x, y, post_h / 2)))
+    post_positions = corner_screw_positions(window_poly, jig, p)
+    if post_positions:
+        part = part + _cylinders_at(post_positions, r_post, post_h, post_h / 2)
+        part = _cut_all(part, _cylinders_at(post_positions, r_bore, post_h + 0.2, post_h / 2))
 
     shared = p.get("_other_tray_pocket") is not None
     if (shared or "_reversible_faces" in p or _has_overhang(p)) and (len(part.solids()) != 1 or not part.is_valid):
@@ -1808,16 +1863,12 @@ def build_cover(p):
     #    柱穿过对应孔为装配组件定位(免螺丝)
     positions = corner_screw_positions(window_poly, jig, p)
     r_post_hole = post_hole_radius(p)  # 柱 Ø9 + 可配置径向间隙
-    for (x, y) in positions:
-        hole = Cylinder(r_post_hole, cover_h + 0.2)
-        cover = cover - hole.moved(bd.Location((x, y, cover_h / 2)))
+    holes = _cylinders_at(positions, r_post_hole, cover_h + 0.2, cover_h / 2)
 
     # 4. 周圈螺丝过孔(B 面配置)
-    for (x, y) in compute_perimeter_screw_positions(jig, window_poly, spacing):
-        hole = Cylinder(peri_d / 2, cover_h + 0.2)
-        cover = cover - hole.moved(bd.Location((x, y, cover_h / 2)))
-
-    return cover
+    holes += _cylinders_at(compute_perimeter_screw_positions(jig, window_poly, spacing),
+                           peri_d / 2, cover_h + 0.2, cover_h / 2)
+    return _cut_all(cover, holes)
 
 
 def build_base(p):
@@ -1853,15 +1904,14 @@ def build_base(p):
         base = chamfer_edges_at(base, base_h, BASE_WINDOW_BEVEL, win_half)
 
     # 3. 周圈通孔(贯穿,与 cover/insert 过孔同心)
-    for (x, y) in compute_perimeter_screw_positions(jig, window_poly, spacing):
-        hole = Cylinder(peri_d / 2, base_h + 0.2)
-        base = base - hole.moved(bd.Location((x, y, base_h / 2)))
+    screw_positions = compute_perimeter_screw_positions(jig, window_poly, spacing)
+    holes = _cylinders_at(screw_positions, peri_d / 2, base_h + 0.2, base_h / 2)
 
     # 4. 4 角定位柱孔(与 cover 角孔同尺寸,默认 Ø9.45,一一对应):
     #    翻面/换面装配时收定位柱
-    for (x, y) in corner_screw_positions(window_poly, jig, p):
-        hole = Cylinder(post_hole_radius(p), base_h + 0.2)
-        base = base - hole.moved(bd.Location((x, y, base_h / 2)))
+    holes += _cylinders_at(corner_screw_positions(window_poly, jig, p),
+                           post_hole_radius(p), base_h + 0.2, base_h / 2)
+    base = _cut_all(base, holes)
 
     # 5. 周圈螺母反沉孔(可选):从底面开口,深 = nut_h + 0.2,
     #    配合机丝螺丝 + 螺母锁紧(替代自攻);六边形适配螺母外形,防转
@@ -1877,15 +1927,15 @@ def build_base(p):
              r_hex * math.sin(i * math.pi / 3.0))
             for i in range(6)
         ]
-        for (x, y) in compute_perimeter_screw_positions(jig, window_poly, spacing):
+        if screw_positions:
             with BuildPart() as bp:
-                with BuildSketch(Plane.XY) as bs:
-                    with BuildLine() as bl:
+                with BuildSketch(Plane.XY):
+                    with BuildLine():
                         Polyline(*[bd.Vector(px, py, 0) for px, py in hex_pts], close=True)
                     make_face()
                 extrude(amount=nut_h + nut_gap)
-            nut_solid = bp.part.moved(bd.Location((x, y, 0)))   # Z=0..nut_h+gap(底面开口)
-            base = base - nut_solid
+            # Z=0..nut_h+gap(底面开口)
+            base = _cut_all(base, [bp.part.moved(bd.Location((x, y, 0))) for x, y in screw_positions])
 
     return base
 

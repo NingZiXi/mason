@@ -14,6 +14,24 @@ export function createPadTexture(width: number, height: number, pads: readonly P
   ctx.fillStyle = "white";
   const patch = document.createElement("canvas");
   for (const pad of pads) {
+    // Plain dark contours composite the same directly. Clear parts need an
+    // isolated patch, and hole rings rely on its clip when they are malformed.
+    // Reallocating the patch for every pad is costly on dense boards.
+    if (pad.parts.every(part => part.polarity !== "C" && !part.holes?.length)) {
+      ctx.globalCompositeOperation = pad.polarity === "C" ? "destination-out" : "source-over";
+      for (const part of pad.parts) {
+        if (part.points.length < 3) continue;
+        ctx.beginPath();
+        part.points.forEach(([x, y], i) => {
+          const px = (x - centerX + width / 2) * scale;
+          const py = (height / 2 + centerY - y) * scale;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.fill("evenodd");
+      }
+      continue;
+    }
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     let darkMinX = Infinity, darkMinY = Infinity, darkMaxX = -Infinity, darkMaxY = -Infinity;
     for (const part of pad.parts) {

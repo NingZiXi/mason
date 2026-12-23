@@ -41,8 +41,8 @@ describe('export file scope', () => {
       parentDir: 'C:\\export', name: 'board', filenames: ['stencil_top.dxf', 'stencil_bottom.dxf'],
     });
     expect(invoke.mock.calls.filter(([command]) => command === 'write_file_bytes')).toEqual([
-      ['write_file_bytes', { path: 'C:\\export\\.mason-export-ours.tmp\\stencil_top.dxf', bytes }],
-      ['write_file_bytes', { path: 'C:\\export\\.mason-export-ours.tmp\\stencil_bottom.dxf', bytes }],
+      ['write_file_bytes', bytes, { headers: { 'x-export-token': 'ours', 'x-export-filename': 'stencil_top.dxf' } }],
+      ['write_file_bytes', bytes, { headers: { 'x-export-token': 'ours', 'x-export-filename': 'stencil_bottom.dxf' } }],
     ]);
     expect(invoke).toHaveBeenCalledWith('commit_model_export', { token: 'ours' });
   });
@@ -56,13 +56,15 @@ describe('export file scope', () => {
 });
 
 function setup(behavior?: (command: string, args?: Record<string, unknown>) => unknown) {
-  const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+  // Raw bodies carry bytes only; every other command has named arguments.
+  const invoke = vi.fn(async (command: string, body?: Record<string, unknown> | ArrayBuffer, _options?: unknown) => {
+    const args = body instanceof ArrayBuffer ? undefined : body;
     const result = behavior?.(command, args);
     if (result !== undefined) return await result;
     if (command === 'begin_model_export') return { token: 'ours', directory: 'C:\\export\\.mason-export-ours.tmp' };
     if (command === 'commit_model_export') return 'C:\\export\\board';
   });
-  const options = { invoke: invoke as <T>(command: string, args?: Record<string, unknown>) => Promise<T>,
+  const options = { invoke: invoke as Parameters<typeof exportModels>[0]['invoke'],
     parentDir: 'C:\\export', name: 'board', params: { pcb_size_x: 20 }, parts };
   return { invoke, options };
 }
@@ -83,9 +85,7 @@ describe('model export transactions', () => {
     config.stencilPlacements.bottom.x = 17;
     config.componentReliefRegions.bottom[0].depth = 2;
     await expect(exportModels({ invoke: options.invoke, parentDir: options.parentDir, name: options.name, parts: writes })).resolves.toBe('C:\\export\\board');
-    const requests = invoke.mock.calls.filter(([command]) => command === 'export_stl').map(([, args]) => ({
-      part: args?.part, params: args?.params, filename: String(args?.outputPath).split('\\').pop(),
-    }));
+    const requests = invoke.mock.calls.filter(([command]) => command === 'export_stl').map(([, args]) => args);
     const shared = {
       shared_stencil_tray: true, jig_print_side: 'top',
       pcb_placement: { x: 6, y: 19, quarter: 0, stencil_flipped: true },
@@ -104,7 +104,7 @@ describe('model export transactions', () => {
 
   it('rolls back staged files if the shared tray cannot be exported', async () => {
     const { invoke, options } = setup((command, args) => {
-      if (command === 'export_stl' && String(args?.outputPath).endsWith('jig_pcb_insert.step')) {
+      if (command === 'export_stl' && args?.filename === 'jig_pcb_insert.step') {
         throw new Error('a slot conflicts with the shared tray');
       }
     });
@@ -124,8 +124,9 @@ describe('model export transactions', () => {
     expect(invoke.mock.calls.map(call => call[0])).toEqual([
       'begin_model_export', 'write_file_bytes', 'export_stl', 'export_stl', 'commit_model_export',
     ]);
-    expect(invoke.mock.calls[1][1]).toMatchObject({ path: 'C:\\export\\.mason-export-ours.tmp\\jig_base.stl', bytes: parts[0].bytes });
-    expect(invoke.mock.calls[2][1]).toMatchObject({ outputPath: 'C:\\export\\.mason-export-ours.tmp\\jig_pcb_insert.stl' });
+    expect(invoke.mock.calls[1]).toEqual(['write_file_bytes', parts[0].bytes,
+      { headers: { 'x-export-token': 'ours', 'x-export-filename': 'jig_base.stl' } }]);
+    expect(invoke.mock.calls[2][1]).toMatchObject({ token: 'ours', filename: 'jig_pcb_insert.stl' });
   });
 
   it('keeps the part number on its in-flight write and separates finalization from success', async () => {

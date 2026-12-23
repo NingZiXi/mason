@@ -125,6 +125,18 @@ impl ExportTransactions {
         }
     }
 
+    /// Resolve a declared file of a live export. The page can only choose among
+    /// the names registered by `begin`, never an arbitrary path on disk.
+    pub fn staged_file(&self, token: &str, filename: &str) -> io::Result<PathBuf> {
+        let pending = self.pending.get(token)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Unknown export transaction"))?;
+        if pending.destination.is_some() || !pending.filenames.iter().any(|name| name == filename) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "File is not part of this export"));
+        }
+        owned_directory(&pending.parent, &pending.staging)?;
+        Ok(pending.staging.join(filename))
+    }
+
     pub fn commit(&mut self, token: &str) -> io::Result<PathBuf> {
         let pending = self.pending.get_mut(token)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Unknown export transaction"))?;
@@ -378,6 +390,21 @@ mod tests {
         assert!(manager.commit("../outside").is_err());
         manager.abort("../outside").unwrap();
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn staged_files_are_limited_to_declared_names_of_a_live_export() {
+        let root = Sandbox::new();
+        let mut manager = ExportTransactions::default();
+        let transaction = manager.begin(&root.0, "board", files()).unwrap();
+        assert_eq!(manager.staged_file(&transaction.token, "jig_base.stl").unwrap(),
+            Path::new(&transaction.directory).join("jig_base.stl"));
+        for name in ["jig_top_cover.stl", "../outside.stl", "C:\\Windows\\outside.stl", ""] {
+            assert!(manager.staged_file(&transaction.token, name).is_err(), "{name:?}");
+        }
+        assert!(manager.staged_file("unknown", "jig_base.stl").is_err());
+        manager.abort(&transaction.token).unwrap();
+        assert!(manager.staged_file(&transaction.token, "jig_base.stl").is_err());
     }
 
     #[test]

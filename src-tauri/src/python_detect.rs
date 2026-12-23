@@ -10,6 +10,9 @@ use std::process::Command;
 pub fn python_command(exe: &str) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    // Pipes otherwise use the system ANSI code page (GBK on Chinese Windows),
+    // which makes logs and tracebacks unreadable as UTF-8.
+    cmd.env("PYTHONIOENCODING", "utf-8");
     #[cfg(target_os = "linux")]
     if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
         clean_appimage_env(&mut cmd, Path::new(&appdir));

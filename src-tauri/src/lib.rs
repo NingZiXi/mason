@@ -26,9 +26,11 @@ pub fn run() {
     }
     #[cfg(windows)]
     let context = window_frame::configure(context);
-    let builder = tauri::Builder::default();
-    #[cfg(windows)]
-    let builder = builder.setup(|app| {
+    let builder = tauri::Builder::default().setup(|app| {
+        if let Ok(dir) = app.path().app_cache_dir() {
+            scad::set_bytecode_cache(dir.join("python-bytecode"));
+        }
+        #[cfg(windows)]
         window_frame::install(app);
         Ok(())
     });
@@ -68,6 +70,7 @@ pub fn run() {
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             handle.state::<photo_transfer::PhotoTransfers>().shutdown();
+            tauri::async_runtime::block_on(scad::shutdown());
         }
     });
 }

@@ -13,7 +13,7 @@ import { createPreviewParameterCache, watchPreviewGeometryChanges } from '../lib
 import { useWorkSessionStore } from "../stores/work-session";
 import { GenerationTasks, isGenerationCancelled } from "../lib/generation-tasks";
 import { cacheStlPart, clearStlCache, type StlCacheEntry } from "../lib/stl-cache";
-import { animateJigVisibility, buildJigAssembly, disposeJigAssembly, inheritJigVisibility, recolorJigAssembly,
+import { animateJigVisibility, buildAssemblyShaderWarmup, buildJigAssembly, disposeJigAssembly, inheritJigVisibility, recolorJigAssembly,
   setJigExplosion, setJigPartsOpacity, setJigReliefInspection, setJigVisibility, setSharedJigPrintingSide, stepJigVisibility } from "../lib/jig-assembly";
 import { activeReliefRegions, effectiveInsertHeight, effectiveJigPrintSide, type JigPrintSide } from '../lib/component-relief';
 import { activeBoardPlacement, isValidPlacement, sharedStencilSheetActive, STENCIL_SIDES } from '../lib/stencil-placement';
@@ -41,8 +41,8 @@ import { vAppTooltip } from '../directives/app-tooltip';
 import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { previewPixelRatio } from '../lib/preview-render-quality';
+import { createPreviewEnvironment, linkShaders, warmPreviewEnvironment } from '../lib/preview-warmup';
+import { previewAntialias, previewPixelRatio } from '../lib/preview-render-quality';
 
 type PartName = ModelPartName;
 type PreviewName = PartName | "assembly";
@@ -337,7 +337,9 @@ function initThreeScene() {
   cam.lookAt(0, 0, 0);
 
   const pixelRatio = previewPixelRatio();
-  const r = new THREE.WebGLRenderer({ canvas, antialias: pixelRatio >= 1.5, alpha: true });
+  const r = new THREE.WebGLRenderer({ canvas, antialias: previewAntialias(), alpha: true });
+  // Reading shader logs forces a synchronous link on the UI thread.
+  r.debug.checkShaderErrors = import.meta.env.DEV;
   // Let CSS own the display size; only the drawing buffer needs resizing.
   // HiDPI 屏采用按设备能力计算的上限:小型 Mac 优先保住交互帧率,
   // CSS 尺寸与模型精度不变。
@@ -814,14 +816,45 @@ function onSlotKeyDown(e: KeyboardEvent) {
   updateSlotLabel();
 }
 
-function applyAssembly(parameterUpdate: boolean) {
-  if (!pcbEnvironment && renderer.value) {
-    const room = new RoomEnvironment();
-    const generator = new THREE.PMREMGenerator(renderer.value);
-    pcbEnvironment = generator.fromScene(room, 0.06);
-    room.dispose();
-    generator.dispose();
+function ensurePcbEnvironment() {
+  if (!pcbEnvironment && renderer.value) pcbEnvironment = createPreviewEnvironment(renderer.value);
+}
+
+// The first assembly view used to link all its shaders inside one frame and
+// freeze the window. Link them in parallel while the engine is still starting,
+// and keep the materials alive so returning to the tab never links again.
+let assemblyWarmup: THREE.Group[] = [];
+let assemblyWarmupTimer: number | null = null;
+let assemblyWarmupStarted = false;
+function scheduleAssemblyWarmup() {
+  if (assemblyWarmupStarted || assemblyWarmupTimer !== null || appMode.value !== 'jig') return;
+  assemblyWarmupTimer = window.setTimeout(() => {
+    assemblyWarmupTimer = null;
+    assemblyWarmupStarted = true;
+    // A failed warm-up only means the shaders link on first use, as before.
+    warmAssembly().catch(error => console.warn('[preview] shader warm-up failed:', error));
+  }, 400);
+}
+
+async function warmAssembly() {
+  const target = renderer.value;
+  if (!target || !scene.value || !camera.value) return;
+  const cancelled = () => disposed;
+  if (!pcbEnvironment) {
+    const environment = await warmPreviewEnvironment(target, cancelled);
+    // Opening the assembly meanwhile already created one synchronously.
+    if (disposed || pcbEnvironment) environment?.dispose();
+    else pcbEnvironment = environment;
   }
+  if (disposed || !scene.value || !camera.value) return;
+  assemblyWarmup = buildAssemblyShaderWarmup(pcbEnvironment?.texture ?? null, modelPalette.value);
+  for (const group of assemblyWarmup) {
+    if (disposed || !await linkShaders(target, group, camera.value, cancelled, scene.value)) return;
+  }
+}
+
+function applyAssembly(parameterUpdate: boolean) {
+  ensurePcbEnvironment();
   const placement = activeBoardPlacement(store.config);
   const group = buildJigAssembly({
     insert: getOrParseGeometry("insert", stlCache.value.insert.bytes, stlCache.value.insert.paramsHash),
@@ -2374,6 +2407,7 @@ onMounted(() => {
   }
   if (store.pythonDetected) renderCurrent();
   scheduleInspectionWarmup();
+  scheduleAssemblyWarmup();
 });
 
 onBeforeUnmount(() => {
@@ -2400,6 +2434,9 @@ onBeforeUnmount(() => {
   controls.value?.removeEventListener("change", onCameraChange);
   controls.value?.removeEventListener("start", onCameraInteraction);
   controls.value?.dispose();
+  if (assemblyWarmupTimer !== null) window.clearTimeout(assemblyWarmupTimer);
+  assemblyWarmup.forEach(disposeJigAssembly);
+  assemblyWarmup = [];
   pcbEnvironment?.dispose();
   pcbEnvironment = null;
   renderer.value?.dispose();
@@ -2749,6 +2786,7 @@ watch(appMode, (m) => {
   inspectionOpen.value = false;
   activePart.value = m === "stencil" ? "stencil_top" : "insert";
   scheduleInspectionWarmup();
+  scheduleAssemblyWarmup();
 }, { flush: 'sync' });
 
 // tab 列表变化(如重新导入 Gerber)后 activePart 不在列表时回退到第一个

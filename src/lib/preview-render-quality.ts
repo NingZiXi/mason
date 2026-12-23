@@ -12,13 +12,24 @@ export interface PreviewNavigatorInfo {
   platform?: string;
 }
 
-export function previewPixelRatio(info: PreviewNavigatorInfo = globalThis.navigator): number {
+/** devicePixelRatio belongs to window; the capability hints belong to navigator. */
+function currentDisplay(): PreviewNavigatorInfo {
+  const { hardwareConcurrency, deviceMemory, platform } = globalThis.navigator as PreviewNavigatorInfo;
+  return { devicePixelRatio: globalThis.devicePixelRatio, hardwareConcurrency, deviceMemory, platform };
+}
+
+function isLowPower({ hardwareConcurrency: cores = 0, deviceMemory: memory = 0, platform = '' }: PreviewNavigatorInfo): boolean {
+  const limit = /Mac/i.test(platform) ? 8 : 4;
+  return cores > 0 && cores <= limit || memory > 0 && memory <= limit;
+}
+
+/** Multisampling matters most at 1x, where every model edge is a visible stair. */
+export function previewAntialias(info: PreviewNavigatorInfo = currentDisplay()): boolean {
+  return !isLowPower(info);
+}
+
+export function previewPixelRatio(info: PreviewNavigatorInfo = currentDisplay()): number {
   const dpr = Number.isFinite(info.devicePixelRatio) && (info.devicePixelRatio ?? 0) > 0
     ? info.devicePixelRatio! : 1;
-  const cores = info.hardwareConcurrency ?? 0;
-  const memory = info.deviceMemory ?? 0;
-  const lowPowerMac = /Mac/i.test(info.platform ?? '') && (cores > 0 && cores <= 8 || memory > 0 && memory <= 8);
-  const lowPowerWebView = cores > 0 && cores <= 4 || memory > 0 && memory <= 4;
-  const cap = lowPowerMac || lowPowerWebView ? 1.25 : 1.5;
-  return Math.min(dpr, cap);
+  return Math.min(dpr, isLowPower(info) ? 1.25 : 1.5);
 }

@@ -9,7 +9,7 @@ import { createPreviewFramingMotion, matchesPreviewView, type PreviewView } from
 const source = readFileSync(new URL('../../components/ModelPreview.vue', import.meta.url), 'utf8');
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1];
 const syntax = createSourceFile('ModelPreview.ts', script, ScriptTarget.Latest, true, ScriptKind.TS);
-const names = new Set(['applyStlToMesh', 'applyAssembly', 'framePreviewObject', 'cancelCameraMotion', 'onCameraInteraction', 'onCameraChange',
+const names = new Set(['applyStlToMesh', 'applyAssembly', 'ensurePcbEnvironment', 'framePreviewObject', 'cancelCameraMotion', 'onCameraInteraction', 'onCameraChange',
   'invalidate', 'animate', 'scrubExplosion', 'resetExplosion', 'settleParameterUpdate', 'advanceParameterSettle', 'finishParameterSettle']);
 const functions = syntax.statements.filter(node => isFunctionDeclaration(node) && names.has(node.name?.text ?? ''));
 const javascript = transpileModule(functions.map(node => node.getText(syntax)).join('\n'),
