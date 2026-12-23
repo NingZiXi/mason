@@ -690,6 +690,12 @@ export default {
     unsupportedPaste: "Unsupported file: {name}. Choose a ZIP or paste Gerber (.gtp/.gbp/.gpt/.gpb/.gbr).",
     outlineNotFound: "No outline file found in the ZIP. Check for .GKO / .GM1 / Edge.Cuts / outline.",
     invalidOutline: "No usable closed contour was found in {name}. Check that the board outline is closed, then import the file again.",
+    outlineRepaired: "Closed {n} small gap(s) in the outline, up to {gap} mm wide. Check the circled spots.",
+    diagnosisLabel: "Drawing of the breaks in the outline",
+    diagnosisBreaks: "{n} circled line end(s) are not connected, up to {gap} mm apart. Join them in your EDA tool and export again.",
+    diagnosisBreaksOnly: "{n} circled line end(s) are not connected. Close the outline in your EDA tool and export again.",
+    diagnosisBranches: "Several lines meet at {n} circled spot(s), so the board edge is unclear. Remove the extra lines and export again.",
+    diagnosisEmpty: "This file contains no lines. It may not be the board outline layer.",
     pasteNotFound: "No paste layer found. Check for .GTP / .GBP or files named paste.",
     noPads: "No pads could be parsed from the paste layers. Check the files.",
 

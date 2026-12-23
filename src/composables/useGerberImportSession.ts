@@ -3,6 +3,7 @@ import type { useGerberOutline } from './useGerberOutline';
 import type { useGerberStencil } from './useGerberStencil';
 import type { PanelVariant } from '../lib/gerber/panel';
 import { openGerberArchive } from '../lib/gerber/import-archive';
+import type { OutlineDiagnosis, OutlineRepair } from '../lib/gerber/outline-diagnosis';
 import { formatImportError } from '../lib/gerber/import-error';
 
 /** Source metadata belongs to the import, not the current mode or selected panel. */
@@ -14,7 +15,14 @@ export interface GerberFileDetails {
   units?: string | null;
   arcs?: number;
   otherOutlines?: string[];
+  /** Gaps closed automatically, relative to the centred outline. */
+  repairs?: OutlineRepair[];
+  /** Set when the shape is estimated because the outline layer is unusable. */
+  diagnosis?: OutlineDiagnosis;
 }
+
+const centred = (repairs: OutlineRepair[] | undefined, { x, y }: { x: number; y: number }) =>
+  repairs?.map(({ at, gap }) => ({ at: [at[0] - x, at[1] - y] as [number, number], gap }));
 
 export interface GerberImportPayload {
   details?: GerberFileDetails;
@@ -44,6 +52,8 @@ export function useGerberImportSession(options: {
   const error = computed(() => formatImportError(failure.value)
     ?? (options.mode() === 'stencil' ? options.stencil.error.value : options.outline.error.value));
 
+  const diagnosis = computed(() => failure.value || options.mode() === 'stencil' ? undefined : options.outline.diagnosis.value);
+
   function cancel() {
     revision++;
     loading.value = false;
@@ -70,7 +80,8 @@ export function useGerberImportSession(options: {
           filename: [result.topPasteFile, result.bottomPasteFile].filter(Boolean).join(' + '),
           sourceFilename: file.name, outlineSource: result.outlineSource,
           details: { outline: result.outlineSource === 'gerber' ? result.outlineFile : null,
-            topPaste: result.topPasteFile, bottomPaste: result.bottomPasteFile, skipped: result.skipped },
+            topPaste: result.topPasteFile, bottomPaste: result.bottomPasteFile, skipped: result.skipped,
+            repairs: centred(result.outlineRepairs, result.bboxCenter), diagnosis: result.outlineDiagnosis },
           outlineFallbackReason: result.outlineFallbackReason,
           isPanel: result.isPanel, panelGrid: result.panelGrid, hasPads: true, variants: result.variants,
         });
@@ -87,6 +98,7 @@ export function useGerberImportSession(options: {
         filename: outline.filename, sourceFilename: file.name, outlineSource: 'gerber',
         details: { outline: outline.filename, topPaste: stencil?.topPasteFile ?? null, bottomPaste: stencil?.bottomPasteFile ?? null,
           skipped: stencil?.skipped, units: outline.bbox.units, arcs: outline.parse.arcsLinearized,
+          repairs: centred(outline.parse.repairs, outline.bboxCenter),
           otherOutlines: options.outline.candidates.value.filter(candidate => candidate.filename !== outline.filename)
             .slice(0, 3).map(candidate => candidate.filename) },
         isPanel: outline.parse.isPanel, panelGrid: outline.parse.panelGrid,
@@ -99,5 +111,5 @@ export function useGerberImportSession(options: {
     }
   }
 
-  return { loading, error, cancel, processSource, processFile: (file: File) => processSource(async () => file) };
+  return { loading, error, diagnosis, cancel, processSource, processFile: (file: File) => processSource(async () => file) };
 }

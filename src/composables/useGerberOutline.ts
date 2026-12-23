@@ -10,7 +10,7 @@
  * 6. 返回 reactive 结果供 UI 使用
  */
 import { ref, computed, shallowRef } from "vue";
-import { GerberImportError, formatImportError } from '../lib/gerber/import-error';
+import { GerberImportError, formatImportError, importDiagnosis } from '../lib/gerber/import-error';
 import { extractOutlineScopes, type GerberOutline } from "../lib/gerber/parser";
 import { openGerberArchive, type GerberArchive } from "../lib/gerber/import-archive";
 import { makePanelVariants, type PanelVariant } from "../lib/gerber/panel";
@@ -36,6 +36,7 @@ export function useGerberOutline() {
   const loading = ref(false);
   const failure = shallowRef<unknown>(null);
   const error = computed(() => formatImportError(failure.value));
+  const diagnosis = computed(() => importDiagnosis(failure.value));
   const result = ref<GerberOutlineResult | null>(null);
   const candidates = ref<OutlineCandidate[]>([]);
   let revision = 0;
@@ -96,7 +97,7 @@ export function useGerberOutline() {
 
   function finalize(filename: string, { panel: outline, single: singleOutline }: ReturnType<typeof extractOutlineScopes>): GerberOutlineResult {
     if (outline.points.length < 3) {
-      throw new GerberImportError('gerber.invalidOutline', { name: filename });
+      throw new GerberImportError('gerber.invalidOutline', { name: filename }, outline.diagnosis);
     }
 
     const variants = makePanelVariants({ panel: outline, single: singleOutline });
@@ -126,6 +127,7 @@ export function useGerberOutline() {
   return {
     loading,
     error,
+    diagnosis,
     result,
     candidates,
     processFile,

@@ -1,4 +1,6 @@
 import { recoverBranchedOutlines } from './outline-branches';
+import type { OutlineRepair } from './outline-diagnosis';
+import { dropRepeatedStrokes } from './outline-duplicates';
 import { MAX_JOIN_MM, outlineEnd, proposeOutlineJoin, type OutlinePoint } from './outline-repair';
 import { conflictingOutlineRepairs, type OutlineSeams } from './outline-topology';
 
@@ -12,11 +14,15 @@ export interface OutlineStroke {
 }
 
 type Path = OutlinePoint[];
-interface Link { target: number; point: OutlinePoint | null; repaired: boolean }
+interface Link { target: number; point: OutlinePoint | null; repaired: boolean; gap: number }
+/** Shorter joins are export rounding, not something worth showing. */
+const NOTABLE_JOIN_MM = 0.1;
+const CLEAR_OF_OTHERS_MM = 0.1;
 const samePoint = (a: OutlinePoint, b: OutlinePoint) => a[0] === b[0] && a[1] === b[1];
 
-export function stitchOutline(strokes: OutlineStroke[]) {
-  const closed: Path[] = [], open: Path[] = [], parts: OutlineStroke[] = [];
+export function stitchOutline(strokes: OutlineStroke[], maxJoin = MAX_JOIN_MM) {
+  const closed: Path[] = [], open: Path[] = [];
+  let parts: OutlineStroke[] = [];
   const groups = new Map<Path, object>();
   function grouped(path: Path, group?: object) {
     if (group) groups.set(path, group);
@@ -33,6 +39,8 @@ export function stitchOutline(strokes: OutlineStroke[]) {
       parts.push(distinct.length === points.length ? stroke : { ...stroke, points: distinct });
     }
   }
+
+  parts = dropRepeatedStrokes(parts);
 
   // A stroke owns two endpoints: 2*i is its start, 2*i+1 its end.
   const ends = parts.flatMap(({ points, startTangent, endTangent }) => [
@@ -70,11 +78,15 @@ export function stitchOutline(strokes: OutlineStroke[]) {
           const join = gap === 0 ? { point: end.point } : proposeOutlineJoin(end, other, gap);
           if (!join) continue;
           if (match) return; // ambiguous junction
-          match = { target: j, point: join.point, repaired: gap !== 0 };
+          match = { target: j, point: join.point, repaired: gap !== 0, gap };
         }
       }
       return match;
     });
+    linkMutual(candidates);
+  }
+
+  function linkMutual(candidates: (Link | undefined)[]) {
     candidates.forEach((candidate, i) => {
       if (candidate && candidate.target > i && candidates[candidate.target]?.target === i) {
         links[i] = candidate;
@@ -83,7 +95,41 @@ export function stitchOutline(strokes: OutlineStroke[]) {
     });
   }
 
+  if (maxJoin > MAX_JOIN_MM) {
+    // Last resort: the nearest loose end, provided every alternative is at
+    // least twice as far away. Look beyond the limit to see those alternatives.
+    const free = ends.flatMap((end, i) => end && !links[i] ? [i] : []).sort((a, b) => ends[a]!.point[0] - ends[b]!.point[0]);
+    const candidates: (Link | undefined)[] = new Array(ends.length);
+    free.forEach((i, at) => {
+      const end = ends[i]!;
+      let target = -1, gap = Infinity, second = Infinity;
+      const visit = (j: number) => {
+        const other = ends[j]!;
+        const dx = other.point[0] - end.point[0];
+        if (Math.abs(dx) > maxJoin * 2) return false;
+        if (parts[i >> 1].group !== parts[j >> 1].group) return true;
+        if ((i ^ 1) === j && parts[i >> 1].points.length < 3) return true;
+        const distance = Math.hypot(dx, other.point[1] - end.point[1]);
+        if (distance < gap) { second = gap; gap = distance; target = j; }
+        else second = Math.min(second, distance);
+        return true;
+      };
+      for (let k = at - 1; k >= 0 && visit(free[k]); k--);
+      for (let k = at + 1; k < free.length && visit(free[k]); k++);
+      if (target < 0 || gap > maxJoin || second <= Math.max(gap * 2, CLEAR_OF_OTHERS_MM)) return;
+      candidates[i] = { target, point: null, repaired: true, gap };
+    });
+    candidates.forEach((candidate, i) => {
+      if (!candidate || candidate.target < i) return;
+      const other = candidates[candidate.target];
+      if (other?.target !== i) return;
+      candidate.point = other.point = proposeOutlineJoin(ends[i]!, ends[candidate.target]!, candidate.gap)?.point ?? null;
+    });
+    linkMutual(candidates);
+  }
+
   const repaired = new Map<Path, OutlineSeams>();
+  const joins = new Map<Path, OutlineRepair[]>();
   const unfinishedStrokes: Path[] = [];
   const sourceStrokes = new Map<Path, Path[]>();
   const visited = new Set<number>();
@@ -101,6 +147,7 @@ export function stitchOutline(strokes: OutlineStroke[]) {
       }
       path.push(p);
     };
+    const notable: OutlineRepair[] = [];
     let entry = start, inferred = false;
     do {
       visited.add(entry >> 1);
@@ -119,6 +166,7 @@ export function stitchOutline(strokes: OutlineStroke[]) {
         previous = original;
       }
       if (exit?.repaired) inferred = true;
+      if (exit && exit.gap >= NOTABLE_JOIN_MM) notable.push({ at: exit.point ?? path[path.length - 1], gap: exit.gap });
       entry = exit?.target ?? -1;
     } while (entry !== -1 && entry !== start);
     if (entry === -1) {
@@ -127,6 +175,7 @@ export function stitchOutline(strokes: OutlineStroke[]) {
     } else {
       append(path[0]);
       if (path.length < 4) return;
+      if (notable.length) joins.set(path, notable);
       if (inferred && seams) repaired.set(path, seams);
       else closed.push(path);
     }
@@ -173,5 +222,5 @@ export function stitchOutline(strokes: OutlineStroke[]) {
     const remaining = strokes.filter(stroke => !recoveredStrokes.has(stroke));
     if (remaining.length > 1) unfinishedStrokesByGroup.set(group, remaining);
   }
-  return { closed, open: open.filter(path => !consumed.has(path)), groups, unfinishedStrokesByGroup };
+  return { closed, joins, open: open.filter(path => !consumed.has(path)), groups, unfinishedStrokesByGroup };
 }

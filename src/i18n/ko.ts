@@ -807,6 +807,12 @@ export default {
     "unsupportedPaste": "지원하지 않는 파일: {name}. ZIP 또는 페이스트 Gerber (.gtp/.gbp/.gpt/.gpb/.gbr)를 선택하세요.",
     "outlineNotFound": "ZIP에 외곽 파일이 없습니다. .GKO / .GM1 / Edge.Cuts / outline을 확인하세요.",
     "invalidOutline": "{name}에서 유효한 닫힌 윤곽을 찾을 수 없습니다. 기판 외곽이 닫혀 있는지 확인한 후 다시 가져오세요.",
+    "outlineRepaired": "기판 외곽의 작은 틈 {n}곳(최대 {gap} mm)을 자동으로 이었습니다. 동그라미로 표시된 위치를 확인하세요.",
+    "diagnosisLabel": "기판 외곽이 끊긴 위치",
+    "diagnosisBreaks": "동그라미로 표시된 선 끝 {n}곳이 이어져 있지 않습니다(최대 {gap} mm). EDA에서 연결한 후 다시 내보내세요.",
+    "diagnosisBreaksOnly": "동그라미로 표시된 선 끝 {n}곳이 이어져 있지 않습니다. EDA에서 외곽을 닫은 후 다시 내보내세요.",
+    "diagnosisBranches": "동그라미로 표시된 {n}곳에서 여러 선이 만나 외곽을 판별할 수 없습니다. 불필요한 선을 지운 후 다시 내보내세요.",
+    "diagnosisEmpty": "이 파일에는 선이 없습니다. 기판 외곽 레이어가 아닐 수 있습니다.",
     "pasteNotFound": "페이스트 레이어가 없습니다. .GTP / .GBP 또는 이름에 paste가 포함된 파일을 확인하세요.",
     "noPads": "페이스트 레이어에서 패드를 찾지 못했습니다. 파일을 확인하세요."
   },

@@ -2,7 +2,7 @@ import { OUTLINE_EPS_MM, type OutlinePoint } from './outline-repair';
 import type { OutlineSeams } from './outline-topology';
 
 type Path = OutlinePoint[];
-interface Node { point: OutlinePoint; edges: Set<Node>; stub: number }
+interface Node { point: OutlinePoint; edges: Set<Node>; stub: number; overlapped?: boolean }
 interface Edge { a: Node; b: Node; minX: number; maxX: number; minY: number; maxY: number }
 interface Segment extends Edge { cuts: Set<Node> }
 interface Junction { edge: Edge; end: Node; point: OutlinePoint; along: number }
@@ -61,6 +61,7 @@ export function recoverBranchedOutlines(strokes: Path[]): RecoveredOutline[] {
   }
   function connect(a: Node, b: Node) {
     if (a === b || distance(a, b) <= EPS) return;
+    if (a.edges.has(b)) a.overlapped = b.overlapped = true;
     a.edges.add(b);
     b.edges.add(a);
   }
@@ -185,7 +186,9 @@ export function recoverBranchedOutlines(strokes: Path[]): RecoveredOutline[] {
       connect(last, edge.b);
     }
   }
-  if (![...nodes.values()].some(n => n.edges.size > 2)) return [];
+  // Edges drawn over each other collapse to a plain ring without any branch.
+  const tangled = (n: Node) => n.edges.size > 2 || n.overlapped;
+  if (![...nodes.values()].some(tangled)) return [];
   for (const [a, b] of matches) {
     if (b && matches.get(b) === a && !tOptions.has(a) && !tOptions.has(b)) bridge(a, b);
   }
@@ -202,7 +205,7 @@ export function recoverBranchedOutlines(strokes: Path[]): RecoveredOutline[] {
       visited.add(next);
       component.push(next);
     }
-    if (!component.some(n => n.edges.size > 2)) continue;
+    if (!component.some(tangled)) continue;
     const leaves = component.filter(n => n.edges.size === 1);
     for (const leaf of leaves) {
       const next = leaf.edges.values().next().value;

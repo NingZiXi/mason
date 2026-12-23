@@ -14,6 +14,7 @@
  */
 import { ref, computed, shallowRef } from "vue";
 import { GerberImportError, formatImportError } from '../lib/gerber/import-error';
+import type { OutlineDiagnosis, OutlineRepair } from '../lib/gerber/outline-diagnosis';
 import type { extractOutlineScopes, GerberOutline } from "../lib/gerber/parser";
 import { openGerberArchive, type GerberArchive } from "../lib/gerber/import-archive";
 import { extractPads, type PadPolygon } from "../lib/gerber/pads";
@@ -41,6 +42,10 @@ export interface GerberStencilResult {
   /** Whether the PCB boundary came from Gerber or was estimated from pad bounds. */
   outlineSource: 'gerber' | 'pads-bounds';
   outlineFallbackReason?: 'missing' | 'invalid';
+  /** Gaps closed automatically, in source coordinates. */
+  outlineRepairs?: OutlineRepair[];
+  /** Why the outline layer could not be used. */
+  outlineDiagnosis?: OutlineDiagnosis;
   topPasteFile: string | null;
   bottomPasteFile: string | null;
   /** 焊盘数量 */
@@ -190,6 +195,8 @@ export function useGerberStencil() {
       outlineFile,
       outlineSource,
       ...(outlineFallbackReason ? { outlineFallbackReason } : {}),
+      ...(outline.repairs ? { outlineRepairs: outline.repairs } : {}),
+      ...(!valid && scopes?.panel.diagnosis ? { outlineDiagnosis: scopes.panel.diagnosis } : {}),
       topPasteFile,
       bottomPasteFile,
       padCount: (applied.topPads?.length ?? 0) + (applied.bottomPads?.length ?? 0),

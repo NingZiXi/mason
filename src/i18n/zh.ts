@@ -690,6 +690,12 @@ export default {
     unsupportedPaste: "不支持的文件：{name}。请选择 ZIP 或锡膏 Gerber (.gtp/.gbp/.gpt/.gpb/.gbr)。",
     outlineNotFound: "ZIP 中未找到板框文件，请检查 .GKO / .GM1 / Edge.Cuts / outline。",
     invalidOutline: "板框文件 {name} 中未找到可用的闭合轮廓。请检查板框是否闭合，再重新导入。",
+    outlineRepaired: "板框有 {n} 处小缺口（最大 {gap} mm），已自动接上。请核对图中圈出的位置。",
+    diagnosisLabel: "板框断点示意图",
+    diagnosisBreaks: "圈出的 {n} 个线头没有接上，最远相距 {gap} mm。请在 EDA 里把它们连好，再重新导出。",
+    diagnosisBreaksOnly: "圈出的 {n} 个线头没有接上。请在 EDA 里把板框连好，再重新导出。",
+    diagnosisBranches: "圈出的 {n} 处有多条线交汇，无法判断哪条是外框。请删掉多余的线，再重新导出。",
+    diagnosisEmpty: "这个文件里没有画出线条，可能选错了板框层。",
     pasteNotFound: "未找到锡膏层，请检查 .GTP / .GBP 或文件名含 paste 的文件。",
     noPads: "锡膏层未解析到焊盘，请检查文件。",
 

@@ -6,6 +6,11 @@ export const NEAR_JOIN_MM = 0.03;
 // missing edges need source geometry. This is a search radius, not a snap radius.
 export const MAX_JOIN_MM = 0.25;
 
+// When nothing else closes the board, accept a somewhat larger gap if only one
+// pairing makes sense. The user is told where. Beyond this, a missing corner
+// could be a fillet, a chamfer or a square, so it is reported, not guessed.
+export const MAX_GUESSED_JOIN_MM = 0.5;
+
 interface OutlineEnd {
   point: OutlinePoint;
   direction: OutlinePoint;

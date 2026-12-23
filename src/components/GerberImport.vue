@@ -11,6 +11,7 @@ import { getPanelBoards, resolvePanelSelection, type PanelMode } from "../lib/ge
 import { useConfigStore } from "../stores/config";
 import PanelBoardPicker from "./PanelBoardPicker.vue";
 import ActionStatusIcon from "./ActionStatusIcon.vue";
+import OutlineDiagnosis from './OutlineDiagnosis.vue';
 import InlineHelp from "./InlineHelp.vue";
 
 const props = withDefaults(defineProps<{
@@ -34,7 +35,7 @@ const stencil = useGerberStencil();
 
 const session = useGerberImportSession({ mode: () => props.mode, outline, stencil, submit,
   onStart: () => { resetImportFeedback(); showPanelDialog.value = false; pendingPanel.value = null; } });
-const { loading, error, processFile } = session;
+const { loading, error, diagnosis, processFile } = session;
 watch(loading, value => { configStore.gerberImporting = value; }, { flush: 'sync' });
 watch(error, value => { if (value) resetImportFeedback(); }, { flush: 'sync' });
 
@@ -214,6 +215,8 @@ const outlinePath = computed(() => {
     pts.length >= 3 ? `M${pts.map(([x, y]) => `${x},${y}`).join("L")}Z` : "";
   return [toSub(display.value.outlinePoints), ...display.value.holes.map(toSub)].join(" ");
 });
+const repairs = computed(() => display.value?.isPanel ? [] : display.value?.details?.repairs ?? []);
+const repairRadius = computed(() => Math.max(...outlineViewBox.value.split(' ').slice(2).map(Number)) * .022);
 // Frame the imported geometry itself. Editing the nominal PCB dimensions must
 // not crop this reference preview or assume the outline is centred at (0, 0).
 const outlineViewBox = computed(() => {
@@ -265,6 +268,7 @@ const outlineViewBox = computed(() => {
     <!-- Error -->
     <el-alert v-if="error" :title="display ? t('gerber.keptBoard') : undefined" type="error" :closable="false" class="error-alert">
       {{ error }}
+      <OutlineDiagnosis v-if="diagnosis" :diagnosis="diagnosis" />
     </el-alert>
 
     <InlineHelp v-if="!display" id="gerber-import-help" class="import-files-help"
@@ -295,6 +299,7 @@ const outlineViewBox = computed(() => {
       <div v-if="display.outlineSource === 'pads-bounds'" class="outline-estimate-note" role="status">
         <p>{{ t(display.outlineFallbackReason === 'invalid' ? 'gerber.estimatedOutlineInvalid' : 'gerber.estimatedOutlineMissing') }}</p>
         <p>{{ t('gerber.estimatedOutlineHint') }}</p>
+        <OutlineDiagnosis v-if="display.details?.diagnosis" :diagnosis="display.details.diagnosis" />
         <button class="link-btn" @click="pickFile">{{ t('gerber.chooseCompleteFile') }}</button>
       </div>
 
@@ -314,8 +319,12 @@ const outlineViewBox = computed(() => {
             stroke-width="1.1"
             vector-effect="non-scaling-stroke"
           />
+          <circle v-for="({ at }, i) in repairs" :key="i" :cx="at[0]" :cy="at[1]" :r="repairRadius" class="repair-mark" />
         </g>
       </svg>
+      <p v-if="repairs.length" class="repair-note" role="status">
+        {{ t('gerber.outlineRepaired', { n: repairs.length, gap: Math.max(...repairs.map(repair => repair.gap)).toFixed(2) }) }}
+      </p>
 
       <!-- Core dimensions and the current board stay prominent. -->
       <div class="result-summary">
@@ -571,6 +580,9 @@ const outlineViewBox = computed(() => {
   margin-bottom: 12px;
   border: 1px solid var(--border-neutral-l1);
 }
+
+.repair-mark { fill: none; stroke: var(--status-warning-default); stroke-width: 1.8; vector-effect: non-scaling-stroke; }
+.repair-note { margin: 0 0 12px; padding: 8px 10px; border-radius: var(--radius-inner); background: var(--status-warning-surface-l1); color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
 
 .result-summary {
   display: flex;

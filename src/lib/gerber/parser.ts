@@ -11,9 +11,14 @@
  * 不依赖 Node stream / readable-stream,纯字符串解析。
  */
 
+import { arcCenter } from "./arc-center";
 import { arcSweep, computeBbox, type BoundingBox } from "./bbox";
 export type { BoundingBox } from "./bbox";
 import { pointInPolygon } from "./geometry";
+import { readGerberCommands } from "./commands";
+import { diagnoseOutline, type OutlineDiagnosis, type OutlineRepair } from "./outline-diagnosis";
+import { dropRepeatedContours } from "./outline-duplicates";
+import { MAX_GUESSED_JOIN_MM, MAX_JOIN_MM } from "./outline-repair";
 import { stitchOutline, type OutlineStroke } from "./outline-stitching";
 import { fragmentedPerimeterFinder } from "./outline-topology";
 import { splitBridgedOutline } from "./bridges";
@@ -124,7 +129,8 @@ export function parseGerber(text: string): ParseResult {
   // 当前弧线模式:undefined=直线, true=CCW, false=CW
   let arcModeCCW: boolean | undefined = undefined;
 
-  const lines = text.split(/\r?\n/);
+  // G74 限制单段圆弧不超过 90°,且 I/J 不带符号
+  let singleQuadrant = false;
 
   // 跟踪当前 X/Y(用于缺省保留)
   let prevX = 0;
@@ -145,7 +151,7 @@ export function parseGerber(text: string): ParseResult {
   let srGrid: { nx: number; ny: number } | undefined;
   let abDepth = 0;
 
-  for (const rawLine of lines) {
+  for (const rawLine of readGerberCommands(text)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("G04")) continue;
 
@@ -224,6 +230,8 @@ export function parseGerber(text: string): ParseResult {
     if (/(?<!\d)G02(?!\d)/i.test(line)) arcModeCCW = false;
     if (/(?<!\d)G03(?!\d)/i.test(line)) arcModeCCW = true;
     if (/(?<!\d)G01(?!\d)/i.test(line)) arcModeCCW = undefined;
+    if (/G74(?!\d)/i.test(line)) singleQuadrant = true;
+    if (/G75(?!\d)/i.test(line)) singleQuadrant = false;
 
     // 解析 D01/D02/D03
     const xMatch = line.match(/X([+-]?(?:\d+(?:\.\d*)?|\.\d+))/);
@@ -236,8 +244,8 @@ export function parseGerber(text: string): ParseResult {
     // 缺省行为:Gerber spec 规定 X/Y 省略时保留上一次的值
     const x = xMatch ? decodeGerberCoordinate(xMatch[1], format.places, format.zero) : prevX;
     const y = yMatch ? decodeGerberCoordinate(yMatch[1], format.places, format.zero) : prevY;
-    const i = iMatch ? decodeGerberCoordinate(iMatch[1], format.places, format.zero) : 0;
-    const j = jMatch ? decodeGerberCoordinate(jMatch[1], format.places, format.zero) : 0;
+    let i = iMatch ? decodeGerberCoordinate(iMatch[1], format.places, format.zero) : 0;
+    let j = jMatch ? decodeGerberCoordinate(jMatch[1], format.places, format.zero) : 0;
 
     if (/D02\*/.test(line)) {
       commands.push({
@@ -257,6 +265,14 @@ export function parseGerber(text: string): ParseResult {
       // interpolate: 检测是否带 I/J(弧线)
       const hasArcOffset = i !== 0 || j !== 0;
       const isArc = hasArcOffset && arcModeCCW !== undefined;
+      if (isArc && singleQuadrant) {
+        const mm = (units === "in" ? 25.4 : 1) / 10 ** format.places[1];
+        const arc = arcCenter(prevX * mm, prevY * mm, x * mm, y * mm, i * mm, j * mm, arcModeCCW!, false);
+        if (arc) {
+          i = arc.cx / mm - prevX;
+          j = arc.cy / mm - prevY;
+        }
+      }
 
       commands.push({
         type: "op",
@@ -341,7 +357,6 @@ function analyzeOutline(text: string) {
   const parsed = parseGerber(text);
   const { format, units, commands } = parsed;
   const inToMm = 25.4;
-  let totalCommands = commands.length;
   let arcs = 0;
 
   const toMm = (raw: number): number => {
@@ -426,7 +441,19 @@ function analyzeOutline(text: string) {
     }
   }
 
-  const { closed, open, groups, unfinishedStrokesByGroup } = stitchOutline(contours);
+  const strict = classifyOutline(parsed, contours, arcs, MAX_JOIN_MM);
+  if (strict.found) return strict.select;
+  const guessed = classifyOutline(parsed, contours, arcs, MAX_GUESSED_JOIN_MM);
+  if (guessed.found) return guessed.select;
+  return (wholePanel: boolean): GerberOutline => ({ ...strict.select(wholePanel),
+    diagnosis: diagnoseOutline(contours.map(contour => contour.points), strict.open) });
+}
+
+function classifyOutline(parsed: ParseResult, contours: OutlineStroke[], arcs: number, maxJoin: number) {
+  const { units } = parsed;
+  const totalCommands = parsed.commands.length;
+  const { closed: stitched, joins, open, groups, unfinishedStrokesByGroup } = stitchOutline(contours, maxJoin);
+  const closed = dropRepeatedContours(stitched, groups);
 
   const areaOf = (c: Array<[number, number]>): number => Math.abs(signedArea(c));
   const contourBbox = (c: Array<[number, number]>) => {
@@ -524,7 +551,7 @@ function analyzeOutline(text: string) {
   const repeatedPanel = srCols * srRows > 1 && repeatedEntries.length > 0;
   const isPanel = repeatedPanel || hasIncompleteNeighbor || boardContours.length >= 2;
 
-  return (wholePanel: boolean): GerberOutline => {
+  const select = (wholePanel: boolean): GerberOutline => {
     // 拼版:外框取全部图形(含工艺边 / V-CUT 框)的整体包围盒,内孔不适用
     let outer: Array<[number, number]> | null = null;
     let totalPoints = 0;
@@ -571,6 +598,7 @@ function analyzeOutline(text: string) {
     }
 
     const rawPoints = outer ?? [];
+    const repairs = isPanel ? [] : [...(outer ? [outer] : []), ...holes].flatMap(path => joins.get(path) ?? []);
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const [x, y] of rawPoints) {
       if (x < minX) minX = x;
@@ -596,8 +624,10 @@ function analyzeOutline(text: string) {
       isPanel,
       panelGrid: repeatedPanel ? { nx: srCols, ny: srRows } : undefined,
       boards: boardContours.length > 1 ? boardContours : undefined,
+      ...(repairs.length ? { repairs } : {}),
     };
   };
+  return { found: boardEntries.length > 0, open, select };
 }
 
 export interface GerberOutline {
@@ -619,6 +649,10 @@ export interface GerberOutline {
   panelGrid?: { nx: number; ny: number };
   /** 可独立选择的子板轮廓(未居中,单位:mm)。混合拼版时每个条目对应一块板。 */
   boards?: GerberBoardOutline[];
+  /** 自动接上的缺口,需要用户核对(拼版不提供) */
+  repairs?: OutlineRepair[];
+  /** 未找到闭合轮廓时的断点信息 */
+  diagnosis?: OutlineDiagnosis;
 }
 
 /** 从板框文件中提取出的独立板框,与 GerberOutline 共用几何字段。 */

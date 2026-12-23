@@ -807,6 +807,12 @@ export default {
     "unsupportedPaste": "未対応のファイル：{name}。ZIP またはペースト Gerber (.gtp/.gbp/.gpt/.gpb/.gbr) を選んでください。",
     "outlineNotFound": "ZIP 内に外形ファイルがありません。.GKO / .GM1 / Edge.Cuts / outline を確認してください。",
     "invalidOutline": "{name} に有効な閉じた輪郭が見つかりません。基板外形が閉じていることを確認し、再度インポートしてください。",
+    "outlineRepaired": "基板外形の小さな隙間 {n} か所（最大 {gap} mm）を自動でつなぎました。丸印の位置を確認してください。",
+    "diagnosisLabel": "基板外形の途切れ箇所",
+    "diagnosisBreaks": "丸印の線端 {n} か所がつながっていません（最大 {gap} mm）。EDA で接続してから、再度出力してください。",
+    "diagnosisBreaksOnly": "丸印の線端 {n} か所がつながっていません。EDA で外形を閉じてから、再度出力してください。",
+    "diagnosisBranches": "丸印の {n} か所で複数の線が交わり、外形を判別できません。余分な線を削除してから、再度出力してください。",
+    "diagnosisEmpty": "このファイルには線がありません。基板外形レイヤーではない可能性があります。",
     "pasteNotFound": "ペースト層が見つかりません。.GTP / .GBP または paste を含むファイル名を確認してください。",
     "noPads": "ペースト層からパッドを取得できません。ファイルを確認してください。"
   },
