@@ -11,6 +11,9 @@ mod scad;
 mod skin_icon;
 #[cfg(windows)]
 mod window_frame;
+#[cfg(target_os = "macos")]
+#[path = "window_frame_macos.rs"]
+mod window_frame;
 
 pub fn run() {
     use tauri::Manager;
@@ -30,7 +33,7 @@ pub fn run() {
         if let Ok(dir) = app.path().app_cache_dir() {
             scad::set_bytecode_cache(dir.join("python-bytecode"));
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         window_frame::install(app);
         Ok(())
     });

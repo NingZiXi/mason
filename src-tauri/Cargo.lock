@@ -2113,6 +2113,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "objc2-app-kit",
+ "objc2-quartz-core",
  "qrcode",
  "regex",
  "serde",
