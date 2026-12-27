@@ -63,6 +63,11 @@ export interface AppConfig {
   stencilCornerRadius: number;
   /** 钢网外框形状:outline=跟随板形 / rect=矩形 */
   stencilFrameShape: "outline" | "rect";
+  /** 无边框平片:不带边框和卡槽,PCB 居中 */
+  stencilFlatSheet: boolean;
+  /** 平片长宽(mm),独立于夹具的 stencilSizeX/Y */
+  flatSheetSizeX: number;
+  flatSheetSizeY: number;
   /** PCB 卡槽间隙(PCB 到卡槽壁单边,mm,默认 0.2) */
   pocketClearance: number;
   /** 喇叭孔:刮刀面开孔放大百分比(100~115,100 = 关闭,默认 105) */
@@ -188,6 +193,9 @@ export const DEFAULT: AppConfig = {
   stencilFrameWidth: 12,
   stencilCornerRadius: 3,
   stencilFrameShape: "outline",
+  stencilFlatSheet: false,
+  flatSheetSizeX: 100,
+  flatSheetSizeY: 100,
   pocketClearance: 0.3,
   stencilTaper: 105,
   stencilStagger: false,
@@ -793,7 +801,7 @@ export const useConfigStore = defineStore("config", () => {
     }
     // —— 打印可行性(FDM 物理极限,stencil 模式专属) ——
     // 钢网外框太薄:FDM 薄壁(<1mm)打印脆弱易断
-    if (c.appMode === "stencil" && c.stencilFrameWidth < 1.0) {
+    if (c.appMode === "stencil" && !c.stencilFlatSheet && c.stencilFrameWidth < 1.0) {
       list.push({
         key: "config.warnings.frameTooThin",
         params: { w: c.stencilFrameWidth },
@@ -884,6 +892,9 @@ export const useConfigStore = defineStore("config", () => {
       c.stencilSizeY = Math.ceil((c.pcbSizeY + 20) / 10) * 10;
     }
     c.stencilLip = Math.round(0.6 * stencilLipMax(c) * 10) / 10;
+    // 平片同样给板子留出余量;之后由用户自行设置,不再联动
+    c.flatSheetSizeX = Math.max(c.flatSheetSizeX, Math.ceil((c.pcbSizeX + 20) / 10) * 10);
+    c.flatSheetSizeY = Math.max(c.flatSheetSizeY, Math.ceil((c.pcbSizeY + 20) / 10) * 10);
 
     // A completed import or scope switch must settle its own dimensions even
     // while an in-flight history replay pauses the regular linkage watchers.

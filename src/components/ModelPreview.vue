@@ -77,6 +77,11 @@ const { t } = useI18n();
 const canvasEl = ref<HTMLCanvasElement | null>(null);
 const containerEl = ref<HTMLElement | null>(null);
 // Imports or a mode switch may finish before this async component mounts.
+/** Present only for a frameless sheet: the same openings, centred on that sheet. */
+interface ApertureInspection {
+  openings: AperturePolygon[];
+  sheet?: { outline: [number, number][]; openings: AperturePolygon[] };
+}
 const activePart = ref<PreviewName>(store.config.appMode === "stencil"
   ? (store.config.stencilPadsTop.length || !store.config.stencilPadsBottom.length ? "stencil_top" : "stencil_bottom")
   : "insert");
@@ -543,7 +548,7 @@ async function renderCurrent(force = false, parameterUpdate = false): Promise<bo
     errorMsg.value = null;
     try {
       const params = buildScadParams();
-      const inspection = await generationTasks.run<{ openings: AperturePolygon[] }>(
+      const inspection = await generationTasks.run<ApertureInspection>(
         'inspect_stencil', {
           params: { ...previewPartParams(params, partName), laser_cutting: true },
           part: PART_TO_RUST[partName],
@@ -551,7 +556,8 @@ async function renderCurrent(force = false, parameterUpdate = false): Promise<bo
       if (seq !== renderSeq || generation !== cacheGeneration || activePart.value !== partName || ui.stencilFabricationMode !== 'laser') return false;
       const width = Number(params.pcb_size_x ?? store.config.pcbSizeX) + LASER_PREVIEW_SHEET_MARGIN * 2;
       const height = Number(params.pcb_size_y ?? store.config.pcbSizeY) + LASER_PREVIEW_SHEET_MARGIN * 2;
-      const geometry = createLaserStencilPreviewGeometry(inspection.openings, width, height, store.config.stencilThickness);
+      const geometry = createLaserStencilPreviewGeometry(inspection.sheet?.openings ?? inspection.openings,
+        width, height, store.config.stencilThickness, inspection.sheet?.outline);
       applyStlToMesh(geometry, `laser:${hash}`, parameterUpdate);
       loading.value = false;
       schedulePreload();
@@ -2682,7 +2688,7 @@ async function exportAll(fmt: ModelExportFormat) {
       const dxfParts: typeof exportParts = [];
       for (const part of exportParts) {
         if (!stillCurrent()) return;
-        const inspection = await generationTasks.run<{ openings: AperturePolygon[] }>(
+        const inspection = await generationTasks.run<ApertureInspection>(
           'inspect_stencil', {
             params: {
               ...part.params,
@@ -2693,7 +2699,7 @@ async function exportAll(fmt: ModelExportFormat) {
           }, 'preview');
         if (!verifyCurrent()) return;
         if (!inspection.openings.length) throw new Error(t('preview.dxfNoOpenings'));
-        const bytes = new TextEncoder().encode(serializeStencilDxf(inspection.openings));
+        const bytes = new TextEncoder().encode(serializeStencilDxf(inspection.sheet?.openings ?? inspection.openings, inspection.sheet?.outline));
         dxfParts.push({ ...part, bytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) });
       }
       exportParts = dxfParts;

@@ -154,6 +154,38 @@ describe('parameter form editing', () => {
     expect(form.numberInput('stencil-pocket-clearance')).toBeTruthy();
     expect(text(form.root)).not.toContain('stencil.laserDxfContents');
   });
+  it('offers a frameless sheet with its own size and restores the frame choice', async () => {
+    const store = useConfigStore();
+    const form = mountForms('stencil');
+    store.config.appMode = 'stencil';
+    store.config.stencilFrameShape = 'rect';
+    click(form.button('stencil.frameSheet'));
+    await nextTick();
+    expect(store.config.stencilFlatSheet).toBe(true);
+    expect(form.button('stencil.frameSheet').props['aria-pressed']).toBe(true);
+    expect(form.button('stencil.frameRect').props['aria-pressed']).toBe(false);
+    (form.numberInput('flat-sheet-length').props.onInput as (value: number) => void)(130);
+    await nextTick();
+    expect(store.config.flatSheetSizeX).toBe(130);
+    expect(store.config.stencilSizeX).toBe(100);
+    expect(all(form.root).some(element => element.props.id === 'stencil-pcb-thickness')).toBe(false);
+    expect(form.numberInput('stencil-thickness')).toBeTruthy();
+    click(form.advancedButton());
+    await nextTick();
+    expect(all(form.root).some(element => element.props.id === 'stencil-frame-width')).toBe(false);
+    expect(all(form.root).some(element => element.props.id === 'stencil-pocket-clearance')).toBe(false);
+    expect(form.numberInput('stencil-corner-radius')).toBeTruthy();
+    click(form.button('stencil.laserCut'));
+    await nextTick();
+    expect(text(form.root)).toContain('stencil.laserDxfContentsSheet');
+    click(form.button('stencil.fdm3d'));
+    await nextTick();
+    click(form.button('stencil.frameRect'));
+    await nextTick();
+    expect(store.config.stencilFlatSheet).toBe(false);
+    expect(form.numberInput('stencil-pcb-thickness')).toBeTruthy();
+    expect(text(form.root)).not.toContain('stencil.sheetSizeX');
+  });
   it('preserves a fractional preset until the user adjusts the global opening scale', async () => {
     const store = useConfigStore();
     store.config.padShrink = 12.5;

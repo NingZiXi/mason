@@ -5,7 +5,7 @@ import { apertureSnapshot, type ApertureSnapshot } from "../lib/pad-overrides";
 
 // Keep only small parameter values. Never copy Gerber geometry into history.
 const HISTORY_KEYS = [...PRESET_KEYS, "pcbSizeX", "pcbSizeY", "pcbThickness",
-  "stencilSizeX", "stencilSizeY", "stencilLip", "jigSize", "platterHeight", "platterMargin",
+  "stencilSizeX", "stencilSizeY", "flatSheetSizeX", "flatSheetSizeY", "stencilLip", "jigSize", "platterHeight", "platterMargin",
   "componentReliefEnabled", "jigPrintSide", "jigTrayMode", "jigFixtures", "jigReversibleSettings", "componentReliefRegions",
   "stencilPlacementEnabled", "stencilSharedSheet", "stencilPlacements"] as const;
 export type ParameterSnapshot = Pick<AppConfig, typeof HISTORY_KEYS[number]> & { apertures: ApertureSnapshot };

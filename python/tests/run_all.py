@@ -33,6 +33,7 @@ ALL_TESTS = [
     "test_holes.py",
     "test_component_relief.py",  # 第二面元件避空、支撑面、镜像和托盘高度
     "test_stencil_placement.py",  # board placed off the stencil centre (photo alignment)
+    "test_flat_sheet.py",     # frameless sheet: size, centring, cut file
     "test_irregular.py",
     "test_hex_nut.py",        # B 面底座 M3 六角螺母沉孔
 ]

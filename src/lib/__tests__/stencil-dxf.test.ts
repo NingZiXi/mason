@@ -26,6 +26,15 @@ describe('DXF stencil aperture export', () => {
     expect(dxf.match(/\r\n90\r\n4\r\n70\r\n1\r\n/g)).toHaveLength(2);
   });
 
+  it('puts the sheet outline last, on its own declared layer', () => {
+    const plain = serializeStencilDxf([square]);
+    expect(plain).not.toContain('SHEET_OUTLINE');
+    const dxf = serializeStencilDxf([square], [[-10, -8], [10, -8], [10, 8], [-10, 8]]);
+    expect(dxf).toContain('2\r\nLAYER\r\n70\r\n2');
+    expect(dxf).toContain('0\r\nLAYER\r\n2\r\nSHEET_OUTLINE');
+    expect(dxf.lastIndexOf('8\r\nSHEET_OUTLINE')).toBeGreaterThan(dxf.lastIndexOf('8\r\nPASTE_OPENINGS'));
+  });
+
   it('rejects an empty stencil export', () => {
     expect(() => serializeStencilDxf([])).toThrow('No stencil apertures');
   });

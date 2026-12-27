@@ -43,7 +43,7 @@ function selectThickness(value: number) {
 type NumberKey =
   | 'pcbThickness' | 'stencilThickness' | 'padShrink' | 'stencilFrameWidth' | 'stencilCornerRadius'
   | 'pocketClearance' | 'stencilStaggerGap' | 'stencilStaggerOffset' | 'stencilTestPointMaxDia'
-  | 'stencilTestPointIsolation' | 'stencilGridSize' | 'stencilGridBar';
+  | 'flatSheetSizeX' | 'flatSheetSizeY' | 'stencilTestPointIsolation' | 'stencilGridSize' | 'stencilGridBar';
 function updateNumber(key: NumberKey, value: number | null | undefined) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value === c.value[key]) return;
   if (key === 'stencilThickness') manualThickness.value = value;
@@ -69,6 +69,12 @@ function updateDefaultApertureScale(value: number | number[] | null | undefined)
   const scale = Math.min(APERTURE_SCALE_ORIGINAL, Math.max(APERTURE_SCALE_MIN, value));
   updateNumber('padShrink', APERTURE_SCALE_ORIGINAL - scale);
 }
+
+function selectFrame(shape: 'outline' | 'rect' | 'sheet') {
+  c.value.stencilFlatSheet = shape === 'sheet';
+  if (shape !== 'sheet') c.value.stencilFrameShape = shape;
+}
+const isFlatSheet = computed(() => c.value.stencilFlatSheet);
 
 const apertureOverrideCount = computed(() => {
   let count = 0;
@@ -107,14 +113,14 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
 
     <details v-if="isLaserMode" class="laser-disclosure">
       <summary><span class="laser-disclosure-icon" aria-hidden="true">i</span>{{ t('stencil.laserDxfSummary') }}</summary>
-      <p>{{ t('stencil.laserDxfContents') }}</p>
+      <p>{{ t(isFlatSheet ? 'stencil.laserDxfContentsSheet' : 'stencil.laserDxfContents') }}</p>
     </details>
 
     <!-- 拼版口径(仅导入拼版 Gerber 时出现) -->
     <PanelScopePicker />
 
     <!-- PCB 板厚(基础参数,影响卡槽深度与总厚度) -->
-    <div v-if="!isLaserMode" class="field">
+    <div v-if="!isLaserMode && !isFlatSheet" class="field">
       <label for="stencil-pcb-thickness" class="field-label">{{ t('config.pcbThickness') }}</label>
       <el-input-number id="stencil-pcb-thickness"
         :model-value="c.pcbThickness"
@@ -132,13 +138,13 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     <!-- 外框形状:跟随板形 / 矩形 -->
     <div v-if="!isLaserMode" class="field">
       <label class="field-label">{{ t('stencil.frameShape') }}</label>
-      <div class="shape-row">
+      <div class="shape-row" role="group" :aria-label="t('stencil.frameShape')">
         <SlidingIndicator />
         <button
           class="shape-btn"
-          :class="{ active: c.stencilFrameShape === 'outline' }"
-          :aria-pressed="c.stencilFrameShape === 'outline'"
-          @click="c.stencilFrameShape = 'outline'"
+          :class="{ active: !isFlatSheet && c.stencilFrameShape === 'outline' }"
+          :aria-pressed="!isFlatSheet && c.stencilFrameShape === 'outline'"
+          @click="selectFrame('outline')"
         >
           <svg viewBox="0 0 28 20" width="28" height="20">
             <path d="M6 2h10l6 5v11l-8 2-6-4-4 2V7z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" transform="scale(0.85) translate(2,1)" />
@@ -147,16 +153,53 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
         </button>
         <button
           class="shape-btn"
-          :class="{ active: c.stencilFrameShape === 'rect' }"
-          :aria-pressed="c.stencilFrameShape === 'rect'"
-          @click="c.stencilFrameShape = 'rect'"
+          :class="{ active: !isFlatSheet && c.stencilFrameShape === 'rect' }"
+          :aria-pressed="!isFlatSheet && c.stencilFrameShape === 'rect'"
+          @click="selectFrame('rect')"
         >
           <svg viewBox="0 0 28 20" width="28" height="20">
             <rect x="4" y="3" width="20" height="14" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5" />
           </svg>
           <span>{{ t('stencil.frameRect') }}</span>
         </button>
+        <button
+          class="shape-btn"
+          :class="{ active: isFlatSheet }"
+          :aria-pressed="isFlatSheet"
+          @click="selectFrame('sheet')"
+        >
+          <svg viewBox="0 0 28 20" width="28" height="20">
+            <path d="M8 5h17l-5 10H3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+          </svg>
+          <span>{{ t('stencil.frameSheet') }}</span>
+        </button>
       </div>
+    </div>
+    <div v-else class="field">
+      <el-checkbox v-model="c.stencilFlatSheet">{{ t('stencil.sheetOutlineDxf') }}</el-checkbox>
+    </div>
+
+    <!-- 平片长宽:只属于这里,不跟随钢网夹具 -->
+    <div v-if="isFlatSheet" class="field">
+      <div class="field-row">
+        <div class="field">
+          <label for="flat-sheet-length" class="field-label">{{ t('stencil.sheetSizeX') }}</label>
+          <el-input-number id="flat-sheet-length"
+            :model-value="c.flatSheetSizeX" :value-on-clear="c.flatSheetSizeX"
+            @update:model-value="updateNumber('flatSheetSizeX', $event)"
+            :min="10" :max="600" :step="5" :precision="1" size="default" style="width: 100%"
+          />
+        </div>
+        <div class="field">
+          <label for="flat-sheet-width" class="field-label">{{ t('stencil.sheetSizeY') }}</label>
+          <el-input-number id="flat-sheet-width"
+            :model-value="c.flatSheetSizeY" :value-on-clear="c.flatSheetSizeY"
+            @update:model-value="updateNumber('flatSheetSizeY', $event)"
+            :min="10" :max="600" :step="5" :precision="1" size="default" style="width: 100%"
+          />
+        </div>
+      </div>
+      <p class="summary-note">{{ t('stencil.sheetHint') }}</p>
     </div>
 
     <!-- 钢网层厚度 -->
@@ -174,7 +217,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
         :min="0.05" :max="1.0" :step="0.05" :precision="2" size="small" style="width: 100%; margin-top: 8px"
         @update:model-value="updateNumber('stencilThickness', $event)" />
       <div class="thickness-summary">
-        <div class="thickness-readout">
+        <div v-if="!isFlatSheet" class="thickness-readout">
           <span class="thickness-metric"><span>{{ t('stencil.totalThickness') }}</span>
             <strong class="summary-number">{{ totalThickness }} <small>mm</small></strong></span>
           <span class="thickness-breakdown">({{ c.pcbThickness }} + {{ c.stencilThickness }})</span>
@@ -238,7 +281,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     </div>
 
     <!-- 取放口(平底梯形:两侧斜坡过渡,底部贴齐 PCB 边缘) -->
-    <InlineHelp v-if="!isLaserMode" id="stencil-pry-notch-help" topic="pryNotch" class="notch-help" :label="t('config.pryNotch')">
+    <InlineHelp v-if="!isLaserMode && !isFlatSheet" id="stencil-pry-notch-help" topic="pryNotch" class="notch-help" :label="t('config.pryNotch')">
       <span class="notch-heading">{{ t('config.pryNotch') }}</span>
       <template #control>
         <PryNotchPicker variant="stencil" />
@@ -256,7 +299,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
     <MotionCollapse lazy :open="showAdvanced"><div class="advanced-body">
       <template v-if="!isLaserMode">
         <div class="field-row">
-          <div class="field">
+          <div v-if="!isFlatSheet" class="field">
             <label for="stencil-frame-width" class="field-label">{{ t('stencil.frameWidth') }}</label>
             <el-input-number id="stencil-frame-width"
               :model-value="c.stencilFrameWidth" :value-on-clear="c.stencilFrameWidth"
@@ -273,7 +316,7 @@ const showAdvanced = defineModel<boolean>('advancedOpen', { default: false });
             />
           </div>
         </div>
-        <div class="field">
+        <div v-if="!isFlatSheet" class="field">
           <InlineHelp id="stencil-pocketClearanceHint" topic="pocket" :label="t('stencil.pocketClearance')" :text="t('stencil.pocketClearanceHint')">
             <label for="stencil-pocket-clearance" class="field-label">{{ t('stencil.pocketClearance') }}</label>
             <template #control>

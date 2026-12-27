@@ -29,6 +29,10 @@ export function modelReliefGeometry(c: AppConfig) {
     : [c.jigPrintSide, normalize(activeReliefRegions(c))];
 }
 
+/** Length and width of a frameless stencil; null while a framed one is made. */
+export const flatSheetSize = (c: AppConfig): [number, number] | null =>
+  c.appMode === 'stencil' && c.stencilFlatSheet ? [c.flatSheetSizeX, c.flatSheetSizeY] : null;
+
 // Keep the exact serialized geometry: keys must also match deep-copied export
 // snapshots. JSON never contains an unescaped newline, so fields stay distinct.
 export interface ImportedGeometryKeys { outline: string; holes: string; top: string; bottom: string }
@@ -55,11 +59,13 @@ export function modelParamsHash(c: AppConfig, keys?: ImportedGeometryKeys) {
       c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,
       c.stencilFilterTestPoints, c.stencilTestPointMaxDia, c.stencilTestPointIsolation,
       c.stencilGrid, c.stencilGridSize, c.stencilGridBar],
+    sheet: flatSheetSize(c),
   }, keys?.outline ?? JSON.stringify(c.pcbOutlinePoints), keys?.holes ?? JSON.stringify(c.pcbOutlineHoles),
   keys?.top ?? JSON.stringify(enginePads(c.stencilPadsTop)), keys?.bottom ?? JSON.stringify(enginePads(c.stencilPadsBottom)));
 }
 export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop), bottom = enginePads(c.stencilPadsBottom)) {
   const pair = sharedStencilTrayPlacements(c);
+  const sheet = flatSheetSize(c);
   const reversible = isReversibleJig(c);
   const reversiblePlacement = (side: 'top' | 'bottom') => activeBoardPlacement({ ...c, jigPrintSide: side });
   const placement = reversible ? reversiblePlacement('top') : pair?.top ?? (c.appMode === 'jig' ? activeBoardPlacement(c) : null);
@@ -113,6 +119,7 @@ export function buildScadParams(c: AppConfig, top = enginePads(c.stencilPadsTop)
     stencil_frame_width: c.stencilFrameWidth,
     stencil_corner_radius: c.stencilCornerRadius,
     stencil_frame_shape: c.stencilFrameShape,
+    ...(sheet ? { stencil_flat_sheet: true, stencil_sheet_x: sheet[0], stencil_sheet_y: sheet[1] } : {}),
     pocket_clearance: c.pocketClearance,
     stencil_taper: c.stencilTaper,
     stencil_stagger: c.stencilStagger,

@@ -2374,6 +2374,10 @@ def _filter_test_point_pads(pad_geoms, sources, candidates, isolation, roles=Non
     return kept
 
 
+# Material kept between an opening and the edge of a frameless sheet (mm).
+FLAT_SHEET_MIN_EDGE = 1.0
+
+
 def _stencil_board_polys(p, side):
     pocket_clr = float(p.get("pocket_clearance", 0.1))
     # PCB 板框多边形(居中坐标系);top 面翻面入槽 → Y 镜像
@@ -2686,6 +2690,7 @@ def inspect_stencil(p, side="top"):
     if side not in ("top", "bottom"):
         raise ValueError("Unknown stencil side")
     laser_cutting = bool(p.get("laser_cutting", False))
+    flat_sheet = _flat_sheet_size(p) is not None
     base, pocket = _stencil_board_polys(p, side)
     overlap_inputs = []
     dark, clear, original, filtered = _prepare_stencil_pads(
@@ -2712,6 +2717,14 @@ def inspect_stencil(p, side="top"):
             raise ValueError("切缝补偿会使部分开孔消失，请减小补偿值")
         final = compensated
     openings = _inspection_polygons(final)
+    sheet_result = {}
+    if flat_sheet and laser_cutting:
+        # The editor keeps board coordinates; cutting needs openings placed on the sheet.
+        sheet, placed, _ = _flat_sheet_layout(p, pocket, [final], [])
+        if kerf_width:
+            sheet = sheet.buffer(kerf_width / 2, resolution=RES, join_style=1)
+        sheet_result = {"sheet": {"outline": _inspection_polygons(sheet)[0]["outer"],
+                                  "openings": _inspection_polygons(placed[0])}}
     pads_list = p.get("stencil_pads_bottom", []) if side == "bottom" else p.get("stencil_pads_top", p.get("stencil_pads", []))
     pads = []
     for g, pol, index in original:
@@ -2735,10 +2748,42 @@ def inspect_stencil(p, side="top"):
                       "polygons": _inspection_polygons(g),
                       "width": g.bounds[2] - g.bounds[0], "height": g.bounds[3] - g.bounds[1]}
                      for g, index, reason in filtered],
-        "pads": pads, "overlaps": overlaps,
+        "pads": pads, "overlaps": overlaps, **sheet_result,
         "summary": {"sourcePads": len(pads), "filteredPads": len(filtered),
                     "openings": len(openings), "invalidPads": len(pads_list) - len(original)},
     }
+
+
+def _flat_sheet_size(p):
+    """Validated length and width of a frameless sheet, or None for a framed stencil."""
+    enabled = p.get("stencil_flat_sheet", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("无边框平片开关必须为布尔值")
+    if not enabled:
+        return None
+    size = p.get("stencil_sheet_x"), p.get("stencil_sheet_y")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
+           for v in size):
+        raise ValueError("无边框平片的长宽必须为有效正数")
+    return float(size[0]), float(size[1])
+
+
+def _flat_sheet_layout(p, pocket_poly, dark, clear):
+    """Sheet outline and aperture masks, with the board centred on the sheet."""
+    size_x, size_y = _flat_sheet_size(p)
+    minx, miny, maxx, maxy = pocket_poly.bounds
+
+    def place(geom):
+        return shapely_translate(geom, -(minx + maxx) / 2, -(miny + maxy) / 2)
+
+    radius = max(0.0, min(float(p.get("stencil_corner_radius", 3.0)), 20.0, min(size_x, size_y) / 2 - 0.5))
+    sheet = rounded_rect_poly(-size_x / 2, -size_y / 2, size_x / 2, size_y / 2, radius)
+    dark = [place(g) for g in dark]
+    # A clipped opening would silently miss paste, and one touching the edge tears the sheet.
+    inner = sheet.buffer(-FLAT_SHEET_MIN_EDGE)
+    if any(not inner.covers(g) for g in dark):
+        raise ValueError("焊盘开孔超出平片范围，请加大平片尺寸")
+    return sheet, dark, [place(g) for g in clear]
 
 
 def build_stencil(p, side="top"):
@@ -2758,9 +2803,13 @@ def build_stencil(p, side="top"):
     pry_notch_scale × 自动基准),形状为梯形凹陷 —— 长边在里贴槽缘、
     短边朝外,两侧斜坡向内张开(手指进入后越往里越宽,托板空间足),
     底部平直贴齐 PCB 边缘,不倒圆角。
+
+    stencil_flat_sheet:无边框平片,只有钢网层,PCB 居中,长宽由用户给定。
     """
     pcb_t = p["pcb_thickness"]
     stencil_t = float(p.get("stencil_thickness", 0.3))
+    if _flat_sheet_size(p) is not None:
+        return _build_flat_sheet(p, side, stencil_t)
     frame_w = float(p.get("stencil_frame_width", 12.0))
     total_h = pcb_t + stencil_t
     r_out = p.get("outer_corner_radius", 5.0)
@@ -2946,6 +2995,27 @@ def build_stencil(p, side="top"):
 # ---------------------------------------------------------------------------
 # 导出与协议(不变)
 # ---------------------------------------------------------------------------
+
+def _build_flat_sheet(p, side, thickness):
+    """Frameless stencil: one plain layer, like a metal sheet."""
+    _, pocket_poly = _stencil_board_polys(p, side)
+    dark, clear, _, _ = _prepare_stencil_pads(p, side, pocket_poly)
+    sheet, dark, clear = _flat_sheet_layout(p, pocket_poly, dark, clear)
+    layer = sheet.difference(shapely_union(dark)) if dark else sheet
+    if clear:
+        layer = layer.union(shapely_union(clear).intersection(sheet))
+    solids = _ocp_prisms([layer], 0.0, thickness)
+    if not solids:
+        raise RuntimeError("无边框平片生成失败")
+    builder = BRep_Builder()
+    compound = TopoDS_Compound()
+    builder.MakeCompound(compound)
+    for solid in solids:
+        builder.Add(compound, solid)
+    part = bd.Part(compound)
+    part._fast_stl = ([(layer, 0.0, thickness)], [])
+    return part
+
 
 def build_part(p, part_name):
     builders = {

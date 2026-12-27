@@ -4,7 +4,7 @@ import type { AppConfig } from "../stores/config";
 // panel scope and derived values belong to the current board, never to presets.
 export const PRESET_KEYS = [
   "stencilThickness", "padShrink", "stencilFrameWidth", "stencilCornerRadius",
-  "stencilFrameShape", "pocketClearance", "stencilTaper", "stencilStagger",
+  "stencilFrameShape", "stencilFlatSheet", "pocketClearance", "stencilTaper", "stencilStagger",
   "stencilStaggerGap", "stencilStaggerOffset", "stencilFilterTestPoints",
   "stencilTestPointMaxDia", "stencilTestPointIsolation", "stencilGrid",
   "stencilGridSize", "stencilGridBar", "screwSpacing", "screwSpec",

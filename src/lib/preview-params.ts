@@ -3,7 +3,7 @@ import type { AppConfig } from '../stores/config';
 import { isReversibleJig } from './jig-printing';
 import { placementGeometryKey, sharedStencilTrayPlacements } from './stencil-placement';
 import { apertureSnapshot } from './pad-overrides';
-import { buildScadParams, enginePads, modelParamsHash, modelReliefGeometry, scadPartHash, type ImportedGeometryKeys } from './model-params';
+import { buildScadParams, enginePads, flatSheetSize, modelParamsHash, modelReliefGeometry, scadPartHash, type ImportedGeometryKeys } from './model-params';
 
 /** Rendering, preloading and metrics repeatedly check the same geometry while
  * asynchronous work completes. Serialize each reactive snapshot once instead
@@ -60,7 +60,7 @@ export function previewGeometrySource(c: AppConfig,
     c.pryNotchSides.join(','), c.pryNotchScale, reliefKey, placementGeometryKey(c),
     isReversibleJig(c), c.appMode === 'jig' && !sharedStencilTrayPlacements(c) ? c.jigPrintSide : null,
     c.stencilThickness, c.padShrink, c.stencilFrameWidth, c.stencilCornerRadius,
-    c.stencilFrameShape, c.pocketClearance,
+    c.stencilFrameShape, flatSheetSize(c)?.join('x'), c.pocketClearance,
     c.stencilTaper, c.stencilStagger, c.stencilStaggerGap, c.stencilStaggerOffset,
     c.stencilFilterTestPoints, c.stencilTestPointMaxDia, c.stencilTestPointIsolation,
     c.stencilGrid, c.stencilGridSize, c.stencilGridBar,

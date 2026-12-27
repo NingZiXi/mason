@@ -25,6 +25,14 @@ describe('flat laser stencil preview', () => {
     geometry.dispose();
   });
 
+  it('follows the real sheet outline when one is given', () => {
+    const geometry = createLaserStencilPreviewGeometry([], 40, 30, 0.2, [[-50, -45], [50, -45], [50, 45], [-50, 45]]);
+    geometry.computeBoundingBox();
+    expect(geometry.boundingBox?.max.x).toBeCloseTo(50);
+    expect(geometry.boundingBox?.max.z).toBeCloseTo(45);
+    geometry.dispose();
+  });
+
   it('rejects invalid sheet sizes', () => {
     expect(() => createLaserStencilPreviewGeometry([], 0, 20, 0.2)).toThrow('positive and finite');
   });

@@ -13,16 +13,19 @@ function addRing(path: THREE.Path, ring: readonly (readonly [number, number])[])
 /** Build a thin, flat sheet preview with the same aperture contours used by DXF export. */
 export function createLaserStencilPreviewGeometry(
   openings: readonly AperturePolygon[], width: number, height: number, thickness: number,
+  outline?: readonly (readonly [number, number])[],
 ): THREE.BufferGeometry {
   if (![width, height, thickness].every(Number.isFinite) || width <= 0 || height <= 0 || thickness <= 0) {
     throw new Error('Laser stencil preview dimensions must be positive and finite');
   }
   const sheet = new THREE.Shape();
-  sheet.moveTo(-width / 2, -height / 2);
-  sheet.lineTo(width / 2, -height / 2);
-  sheet.lineTo(width / 2, height / 2);
-  sheet.lineTo(-width / 2, height / 2);
-  sheet.closePath();
+  if (!outline || !addRing(sheet, outline)) {
+    sheet.moveTo(-width / 2, -height / 2);
+    sheet.lineTo(width / 2, -height / 2);
+    sheet.lineTo(width / 2, height / 2);
+    sheet.lineTo(-width / 2, height / 2);
+    sheet.closePath();
+  }
   const islandShapes: THREE.Shape[] = [];
   for (const aperture of openings) {
     const cutout = new THREE.Path();

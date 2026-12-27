@@ -196,6 +196,14 @@ pub struct ScadParams {
     /// 钢网外框形状:outline=跟随板形(默认)/ rect=矩形
     #[serde(default = "default_stencil_frame_shape")]
     pub stencil_frame_shape: String,
+    /// Build a plain sheet instead of a framed stencil with a PCB pocket.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stencil_flat_sheet: bool,
+    /// Length and width of the plain sheet (mm).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stencil_sheet_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stencil_sheet_y: f64,
     /// PCB 卡槽间隙(PCB 到卡槽壁单边,mm,默认 0.2)
     #[serde(default = "default_pocket_clearance")]
     pub pocket_clearance: f64,
@@ -835,6 +843,25 @@ mod parameter_tests {
         let params: ScadParams = serde_json::from_value(raw).unwrap();
         assert!(params.laser_cutting);
         assert_eq!(serde_json::to_value(params).unwrap()["laser_cutting"], json!(true));
+    }
+
+    #[test]
+    fn flat_sheet_defaults_off_and_keeps_its_size() {
+        let mut raw = json!({
+            "pcb_size_x": 20, "pcb_size_y": 20, "pcb_thickness": 1.6,
+            "pcb_pocket_clearance": 0.2, "screw_spacing": 40,
+            "base_height": 4, "top_cover_height": 4, "jig_size": 100
+        });
+        let defaults: ScadParams = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!defaults.stencil_flat_sheet);
+        assert!(serde_json::to_value(defaults).unwrap().get("stencil_sheet_x").is_none());
+        raw["stencil_flat_sheet"] = json!(true);
+        raw["stencil_sheet_x"] = json!(120.0);
+        raw["stencil_sheet_y"] = json!(80.0);
+        let params: ScadParams = serde_json::from_value(raw).unwrap();
+        let value = serde_json::to_value(params).unwrap();
+        assert_eq!(value["stencil_flat_sheet"], json!(true));
+        assert_eq!((&value["stencil_sheet_x"], &value["stencil_sheet_y"]), (&json!(120.0), &json!(80.0)));
     }
 
     #[test]
